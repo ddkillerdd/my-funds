@@ -846,6 +846,7 @@ onBeforeUnmount(() => { clearInterval(purchaseClockTimer) })
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
 }
 
 .last-gen {
@@ -1245,5 +1246,31 @@ onBeforeUnmount(() => { clearInterval(purchaseClockTimer) })
   color: #909399;
   font-size: 13px;
   line-height: 1.6;
+}
+
+/* 仅在顾问页将窄屏侧栏改为可横滑的顶部导航，给基金卡片留足宽度。 */
+@media (max-width: 820px) {
+  :global(.app-container:has(.advisor-view)) { flex-direction: column; }
+  :global(.app-container:has(.advisor-view) .app-sidebar) {
+    width: 100% !important;
+    overflow-x: auto;
+    overflow-y: hidden;
+    flex: 0 0 48px;
+  }
+  :global(.app-container:has(.advisor-view) .sidebar-header) { display: none; }
+  :global(.app-container:has(.advisor-view) .app-sidebar .el-menu) { display: flex; width: max-content; }
+  :global(.app-container:has(.advisor-view) .app-sidebar .el-menu-item) { height: 48px; padding: 0 12px; }
+  :global(.app-container:has(.advisor-view) .app-main) { min-height: 0; padding: 12px; }
+  .advisor-view { padding: 0; overflow-wrap: anywhere; }
+  .page-title { margin-bottom: 12px; font-size: 20px; }
+  .action-card :deep(.el-col), .advisor-view > .el-row > .el-col,
+  .market-analysis :deep(.el-col) { flex: 0 0 100%; max-width: 100%; }
+  .action-card :deep(.el-button) { width: 100%; margin-top: 14px; }
+  .capital-wrap { margin-left: 0; flex-wrap: wrap; }
+  .history-card { min-height: 0; margin-bottom: 12px; }
+  .history-list { max-height: 144px; }
+  .backtest-grid, .gt-fund-row, .section-header { flex-wrap: wrap; }
+  .backtest-cell { flex: 1 1 38%; }
+  .advisor-view :deep(.el-card__body) { padding: 14px; }
 }
 </style>
