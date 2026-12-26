@@ -55,7 +55,8 @@ def test_truncation_rolls_back(db, monkeypatch):
 
 
 # 在不连接实际 MySQL 的情况下编译同一迁移，验证仅修改目标列且可安全重入。
-def test_migration_sql(monkeypatch):
+@pytest.mark.parametrize("collation", [None, "utf8mb4_unicode_ci"])
+def test_migration_sql(monkeypatch, collation):
     import importlib.util
     import io
     from pathlib import Path
@@ -66,14 +67,21 @@ def test_migration_sql(monkeypatch):
     out = io.StringIO()
     ctx = MigrationContext.configure(dialect_name="mysql", opts={"as_sql": True, "output_buffer": out})
     migration.op = Operations(ctx)
-    col = {"name": "report_json", "type": mysql.TEXT(), "nullable": False, "comment": "完整分析报告 JSON"}
+    col = {"name": "report_json", "type": mysql.TEXT(collation=collation), "nullable": False, "comment": "完整分析报告 JSON"}
     monkeypatch.setattr(migration.sa, "inspect", lambda conn: SimpleNamespace(get_columns=lambda name: [col]))
     migration.upgrade()
     col["type"] = mysql.MEDIUMTEXT()
     migration.upgrade()
     sql = out.getvalue()
     assert sql.count("ALTER TABLE") == 1
-    assert "advisor_report MODIFY report_json MEDIUMTEXT NOT NULL" in sql
+    clause = f" COLLATE {collation}" if collation else ""
+    assert f"advisor_report MODIFY report_json MEDIUMTEXT{clause} NOT NULL" in sql
+    col["type"] = mysql.LONGTEXT()
+    with pytest.raises(RuntimeError):
+        migration.upgrade()
+    col.update(type=mysql.TEXT(), nullable=True)
+    with pytest.raises(RuntimeError):
+        migration.upgrade()
     with pytest.raises(RuntimeError):
         migration.downgrade()
 
