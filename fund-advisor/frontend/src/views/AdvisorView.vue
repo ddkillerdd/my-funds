@@ -157,6 +157,7 @@
                 方向覆盖率 {{ backtestStats.coverage !== null ? Math.round((backtestStats.coverage||0)*100) + '%' : '—' }}；
                 命中 {{ backtestStats.hits }} / 方向建议 {{ backtestStats.directional }}；
                 中性 {{ backtestStats.neutral }}；待验证 {{ backtestStats.pending }}
+                <div>沪深300统一对照 · 缺失基准已排除 {{ backtestStats.excluded_missing_benchmark ?? '—' }} 条</div>
               </div>
               <el-alert type="info" :closable="false" title="方向命中率不是赚钱概率；当前统计未完整计入实际成交和交易费用，不代表已证明策略能盈利。" />
               <div v-if="Object.keys(backtestStats.by_action||{}).length" class="by-action">
@@ -382,7 +383,7 @@
           <el-card v-if="report.debate_verdict" shadow="hover" class="section-card">
             <template #header>
               <div class="section-header">
-                <el-icon :size="20"><WarnTriangleFilled v-if="!report.debate_verdict.passed" /><CircleCheckFilled v-else /></el-icon>
+                <el-icon :size="20"><WarnTriangleFilled v-if="!validationPassed(report.debate_verdict)" /><CircleCheckFilled v-else /></el-icon>
                 <span>跨模型验证</span>
                 <el-tag v-if="report.debate_verdict.severity === 'high'" type="danger" size="small">严重</el-tag>
                 <el-tag v-else-if="report.debate_verdict.severity === 'medium'" type="warning" size="small">中等</el-tag>
@@ -400,7 +401,7 @@
               <strong>裁决:</strong> {{ report.debate_verdict.arbiter.rationale }}
             </div>
             <p v-if="!report.debate_verdict.issues?.length && !report.debate_verdict.arbiter?.rationale" class="empty-hint">
-              {{ report.debate_verdict.recommendation || '验证通过' }}
+              {{ validationPassed(report.debate_verdict) ? (report.debate_verdict.recommendation || '验证通过') : '验证未通过或未完成，暂不操作' }}
             </p>
           </el-card>
 
@@ -493,7 +494,7 @@ async function loadPublicOptions() {
   publicOptions.value = []
   publicOptionsError.value = ''
   try {
-    publicOptions.value = await queryPublicPurchaseOptions()
+    publicOptions.value = await queryPublicPurchaseOptions(fetch, true)
   } catch {
     publicOptionsError.value = '公开信息查询失败，本次不展示旧费率；请稍后自行查看平台。'
   } finally {
@@ -554,9 +555,17 @@ function actionLabel(action) {
   return labels[action] || action
 }
 
+// 兼容旧报告，不把交叉验证故障显示成通过。
+function validationPassed(verdict) {
+  return verdict?.passed === true && (verdict.cross_validation_status ?? 'passed') === 'passed'
+    && !JSON.stringify(verdict.v3_warnings || []).includes('交叉验证LLM调用失败')
+}
+
+// 对照后端拦截码解释金额为何归零。
 function policyReasonLabel(reason) {
   const labels = {
     analysis_degraded: '分析链路已降级，本次金额归零',
+    cross_validation_failed: '交叉验证未通过或调用失败，暂不操作',
     report_data_quality_not_ready: '数据质量不足，本次金额归零',
     single_fund_daily_limit: '每天只允许一只基金买入',
     daily_buy_limit_reached: '今日20元额度已用完',

@@ -55,6 +55,22 @@ def _fund_quality_map(report: dict) -> dict[str, dict]:
     return result
 
 
+# 同时核对新版验证状态和旧版警告，防止历史报告错误的通过标记解除拦截。
+def cross_validation_failed(report: dict) -> bool:
+    verdict = report.get("debate_verdict", {})
+    if not isinstance(verdict, dict) or verdict.get("passed") is False:
+        return True
+    if verdict.get("cross_validation_status", "passed") != "passed":
+        return True
+    # 旧版曾以 0.45 的兜底置信度判为通过，失败信息只留在警告中。
+    warnings = verdict.get("v3_warnings") or []
+    if isinstance(warnings, str):
+        warnings = [warnings]
+    return not isinstance(warnings, list) or any(
+        isinstance(warning, str) and "交叉验证LLM调用失败" in warning for warning in warnings
+    )
+
+
 def _global_data_ready(report: dict) -> tuple[bool, list[str]]:
     """检查报告是否足以生成可执行金额，任何降级均失败关闭。"""
     reasons = []
@@ -62,6 +78,8 @@ def _global_data_ready(report: dict) -> tuple[bool, list[str]]:
     completeness = report.get("completeness") or {}
     if bool(degradation.get("any")):
         reasons.append("analysis_degraded")
+    if cross_validation_failed(report):
+        reasons.append("cross_validation_failed")
     quality = str(completeness.get("data_quality") or "unknown").strip().lower()
     if quality not in _GOOD_QUALITY:
         reasons.append("report_data_quality_not_ready")
@@ -85,9 +103,10 @@ def _strict_cooldown_exception(report: dict, action: dict, quality_map: dict[str
 
 
 def _history_budget(executions: Iterable, today: date) -> dict:
-    """按用户回填的实际成交金额计算今日、本月买入额和最近买入日。"""
+    """按实际付款汇总跨报告的当日买入代码、日月买入额和最近买入日。"""
     daily_spent = 0.0
     monthly_spent = 0.0
+    daily_buy_codes = set()
     buy_dates = []
     for row in executions:
         amount = _to_finite_float(_field(row, "actual_amount"), 0.0)
@@ -100,12 +119,16 @@ def _history_budget(executions: Iterable, today: date) -> dict:
             continue
         if trade_day == today:
             daily_spent += amount
+            # 旧版纯金额汇总不含代码；逐笔反馈有代码字段时，空值也不能放行其他基金。
+            if not isinstance(row, dict) or "fund_code" in row:
+                daily_buy_codes.add(str(_field(row, "fund_code") or "").strip())
         if trade_day.year == today.year and trade_day.month == today.month and trade_day <= today:
             monthly_spent += amount
         if trade_day < today:
             buy_dates.append(trade_day)
     return {
         "daily_spent": round(daily_spent, 2),
+        "daily_buy_codes": daily_buy_codes,
         "monthly_spent": round(monthly_spent, 2),
         "last_buy_date": max(buy_dates) if buy_dates else None,
     }
@@ -176,6 +199,10 @@ def apply_execution_policy(
         exception = _strict_cooldown_exception(result, action, quality_map)
         action["cooldown_exception"] = exception
         reasons = []
+        # 仅同一只基金可继续使用剩余额度；出现多只记录时不再追加，也不改投备选。
+        bought_today = budget["daily_buy_codes"]
+        if bought_today and bought_today != {str(action.get("fund_code") or "").strip()}:
+            reasons.append("single_fund_daily_limit")
         if daily_remaining <= 0:
             reasons.append("daily_buy_limit_reached")
         if monthly_remaining <= 0:

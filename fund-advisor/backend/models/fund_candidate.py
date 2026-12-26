@@ -22,11 +22,12 @@ class FundCandidate(Base):
     latest_nav = Column(Numeric(10, 4), default=None)
     nav_change_pct = Column(Numeric(8, 4), default=None)
     label = Column(String(200), default=None)         # 行业/主题标签(逗号分隔)
-    open_apply = Column(Integer, default=1)           # 是否开放申购
+    open_apply = Column(Integer, nullable=True)       # 申购状态缺少证据时保持未知
     status = Column(Integer, default=1)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
+    # 刷新时也要清除历史默认的开放标记，不能因缺值跳过该列。
     @classmethod
     def upsert(cls, session, fund_code: str, fund_name: str, **kwargs):
         """按 fund_code 写或更新一条候选(唯一键)。
@@ -36,13 +37,14 @@ class FundCandidate(Base):
         values = {
             "fund_code": fund_code,
             "fund_name": fund_name,
+            "open_apply": None,
         }
         values.update(kwargs)
         stmt = mysql_insert(cls).values(**values)
         update_cols = dict(values)
         update_cols.pop("fund_code", None)
         stmt = stmt.on_duplicate_key_update(**{
-            k: v for k, v in update_cols.items() if v is not None
+            k: v for k, v in update_cols.items() if v is not None or k == "open_apply"
         })
         session.execute(stmt)
         session.commit()

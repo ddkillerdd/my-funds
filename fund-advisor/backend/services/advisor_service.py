@@ -305,8 +305,9 @@ class AdvisorService:
         ).scalars().all()
         return set(rows)
 
-    def _load_nav_history(self, fund_code: str, limit: int = 252) -> List[NavPoint]:
-        """加载单只基金最近的净值历史 (最多1年)。"""
+    # 一年动量需要 252 个收益区间，必须同时取得起点和终点。
+    def _load_nav_history(self, fund_code: str, limit: int = 253) -> List[NavPoint]:
+        """按时间升序返回最近的净值，较短历史保持实际长度。"""
         rows = self.db.execute(
             select(FundNavHistory.nav_date, FundNavHistory.unit_nav)
             .where(FundNavHistory.fund_code == fund_code)
@@ -404,6 +405,7 @@ class AdvisorService:
             })
         return actions
 
+    # 将新分析转换成接口报告，审核结论和置信度分开传递。
     def _report_to_api_json(self, report: AnalysisReport, t0: float) -> dict:
         """将 AnalysisReport 转换为 API 兼容的 JSON 格式"""
 
@@ -507,14 +509,16 @@ class AdvisorService:
 
         # ---- 交叉验证 ----
         cf = report.confidence
+        audit_status = cf.cross_validation_status if cf else "skipped"
         debate_verdict = {
-            "passed": cf.overall > 0.4 if cf else True,
-            "severity": "low" if cf and cf.overall > 0.5 else "medium",
+            "cross_validation_status": audit_status,
+            "passed": audit_status == "passed",
+            "severity": "low" if audit_status == "passed" and cf.overall > 0.5 else "medium",
             "issues": [],
             "recommendation": cf.suggestion if cf else "",
             "arbiter": None,
             # v3 新增
-            "v3_overall_confidence": cf.overall if cf else 0.5,
+            "v3_overall_confidence": cf.overall if cf else 0.0,
             "v3_confidence_label": cf.overall_label if cf else "",
             "v3_warnings": cf.warnings if cf else [],
         }
@@ -716,7 +720,7 @@ class AdvisorService:
                 "steps": report.degradation.degraded_steps if report.degradation else [],
             },
             "completeness": {
-                "pct": report.completeness.completeness_pct if report.completeness else 100,
+                "pct": report.completeness.completeness_pct if report.completeness else 0.0,
                 "data_quality": report.completeness.data_quality_label if report.completeness else "unknown",
             },
             "engine_version": "v3",

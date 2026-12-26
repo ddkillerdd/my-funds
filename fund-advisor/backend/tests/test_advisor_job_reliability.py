@@ -91,6 +91,10 @@ class PersistenceDB:
     def add(self, obj):
         pass
 
+    # 模拟同一事务内刷新待写入的记录。
+    def flush(self):
+        pass
+
     # 可选择模拟持久化失败。
     def commit(self):
         if self.fail_commit:

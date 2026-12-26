@@ -5,7 +5,9 @@ from datetime import datetime, time, timedelta, timezone
 from html import escape
 import re
 
+from backend.services.execution_policy import cross_validation_failed
 from backend.services.purchase_channel_service import SHANGHAI, decimal_value, plan_purchase
+from backend.services.research_pool import research_watchlist
 
 
 REASON_LABELS = {
@@ -13,6 +15,9 @@ REASON_LABELS = {
     "stale_report": "报告不是当天生成、时间异常或已超过30分钟",
     "outside_decision_window": "已不在14:00至14:45决策时段，或不是工作日",
     "analysis_not_ready": "分析降级或数据质量不满足要求",
+    "cross_validation_failed": "交叉验证未通过或调用失败，暂不操作",
+    "report_data_quality_not_ready": "原报告数据质量不足，暂不操作",
+    "buy_direction_invalid": "买入方向与金额不一致，暂不操作",
     "budget_not_rechecked": "未能重新核对跨平台实际支出和剩余预算",
     "policy_blocked": "原报告已被门禁拦截，预览不能恢复候选金额",
     "channel_unverified": "渠道、账户资格、费用或额度未通过复核",
@@ -50,6 +55,8 @@ def _global_reasons(analysis, created_at, clock, budget_rechecked):
         reasons.append("stale_report")
     if clock.weekday() >= 5 or not time(14, 0) <= clock.time().replace(tzinfo=None) < time(14, 45):
         reasons.append("outside_decision_window")
+    if cross_validation_failed(analysis):
+        reasons.append("cross_validation_failed")
     quality = str((analysis.get("completeness") or {}).get("data_quality") or "").lower()
     if (analysis.get("degradation") or {}).get("any") or quality not in {"good", "adequate", "良好", "充足"} or policy.get("data_quality_ready") is not True:
         reasons.append("analysis_not_ready")
@@ -83,7 +90,10 @@ def _delivery_action(action, global_reasons, clock, payment_cap, multiple_buys):
         policy_reasons = action.get("policy_reasons")
         if not isinstance(policy_reasons, list) or not policy_reasons:
             policy_reasons = ["policy_blocked"]
-        item["reasons"].extend(reason if isinstance(reason, str) and reason in REASON_LABELS else "policy_blocked" for reason in policy_reasons)
+        for reason in policy_reasons:
+            label = reason if isinstance(reason, str) and reason in REASON_LABELS else "policy_blocked"
+            if label not in item["reasons"]:
+                item["reasons"].append(label)
     if raw < 0:
         item["reasons"].append("redemption_fee_unverified")
     elif raw > 0:
@@ -136,6 +146,13 @@ def _render_html(report_id, clock, actions, global_reasons=()):
         )
     conclusion = "有待手动确认的付款预览" if any(item["payment_rmb"] > 0 for item in actions) else "今日不操作 · 0.00元"
     summary = "；".join(REASON_LABELS.get(reason, "未满足安全条件") for reason in dict.fromkeys(global_reasons))
+    # 研究列表只生成独立的静态说明，不并入动作、付款合计或可买性核验。
+    watchlist = research_watchlist([item["fund_code"] for item in actions])
+    observations = "".join(
+        f"<li><strong>{esc(item['fund_name'])}（{esc(item['fund_code'])}）</strong>"
+        f" · {esc(item['group'])}{' · 标的重叠' if item['overlap'] else ''}<br>{esc(item['note'])}</li>"
+        for item in watchlist
+    )
     return (
         '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
         '<body style="font-family:-apple-system,sans-serif;max-width:680px;margin:auto;padding:18px;color:#303133;line-height:1.7">'
@@ -144,6 +161,8 @@ def _render_html(report_id, clock, actions, global_reasons=()):
         f"<p>{esc(summary)}</p>"
         '<p>日付款最多20元、月付款最多200元，所有平台合计且包含申购费。节假日仍须由原交易日门禁判断。</p>'
         + "".join(cards)
+        + "<h2>扩展观察（仅研究，不计入持仓和付款）</h2>"
+        + (f'<ul style="padding-left:20px;overflow-wrap:anywhere">{observations}</ul>' if observations else "<p>暂无其他观察对象。</p>")
         + '<p>只展示代码门禁后的结果。不会把原始候选、目标仓位或模型自由文字当作下单指令。</p>'
         '<p>申购费比较不等于持有期总成本排名；已计入净值的管理、托管及销售服务费不重复扣除。实际费用、份额和净值以平台确认为准。</p>'
         '<p style="color:#909399">不自动交易、不预约；下单前仍需确认账户额度和最新状态。历史命中率不是盈利概率，不保证收益。</p></body></html>'

@@ -52,17 +52,21 @@ export function publicFeeLabel(value) {
 
 // 来源链接只由允许的基金代码构造，不能把上游文本变成任意链接。
 export function publicSourceUrl(code) {
-  return ['013308', '022430', '270042', '018044'].includes(code)
+  return ['013308', '022430', '270042', '018044', '007466', '007467', '007170', '000216', '000217', '016453'].includes(code)
     ? `https://fundf10.eastmoney.com/jjfl_${code}.html` : undefined
 }
 
 // 手动请求只读公开入口，无自动刷新、重试或任何账户写入。
-export async function queryPublicPurchaseOptions(request = fetch) {
-  const response = await request('/api/advisor/purchase-options/public', {
+export async function queryPublicPurchaseOptions(request = fetch, includeResearch = false) {
+  const url = '/api/advisor/purchase-options/public' + (includeResearch ? '?include_research=true' : '')
+  const response = await request(url, {
     method: 'GET', signal: AbortSignal.timeout(25000),
   })
   if (!response.ok) throw new Error('公开来源暂不可用')
   const data = await response.json()
   if (data.readonly !== true || data.account_verified !== false || !Array.isArray(data.items)) throw new Error('公开来源返回格式异常')
-  return data.items.filter(item => item && publicSourceUrl(item.fund_code) && item.evidence_scope === 'public_only')
+  return data.items.filter(item => item && publicSourceUrl(item.fund_code) && item.evidence_scope === 'public_only'
+    && !item.is_trade_instruction && !item.account_eligible && !item.payment_rmb)
+    .sort((a, b) => Number(!!b.is_holding) - Number(!!a.is_holding)
+      || Number(!!a.overlap) - Number(!!b.overlap) || String(a.group || '').localeCompare(String(b.group || ''), 'zh-CN'))
 }

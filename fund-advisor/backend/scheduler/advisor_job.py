@@ -9,7 +9,6 @@
 投递和去重由 OpenClaw 负责。
 """
 
-import json
 import logging
 from datetime import datetime, date
 from typing import Optional
@@ -17,11 +16,11 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from backend.services.advisor_service import AdvisorService
-from backend.models.advisor_report import AdvisorReport
+from backend.services.report_store import save_report
+from backend.services.execution_policy import cross_validation_failed
 
 logger = logging.getLogger(__name__)
 
-MAX_REPORTS = 30  # 与 api/advisor.py 保持一致，最多保留最近报告份数
 OPERATION_SCOPE = "advisor_analysis_with_persistence_and_backtest_updates"
 
 
@@ -45,79 +44,9 @@ class AdvisorJob:
         from datetime import timezone, timedelta
         return datetime.now(timezone(timedelta(hours=8))).date()
 
+    # 两个入口共用保存逻辑；本轮只有取得新编号后才进入回测。
     def _persist_report(self, result: dict) -> None:
-        """保存分析报告到 advisor_report（与 POST /api/advisor/analyze 一致）。
-
-        写入报告 + RFC-012 建议回测快照 + 清理旧报告（保留最近 MAX_REPORTS 份）。
-        任何失败都不阻断主流程（只记日志，不影响发邮件）。
-        """
-        try:
-            report = AdvisorReport(
-                report_json=json.dumps(result, ensure_ascii=False),
-                model_used=result.get("model", self.model),
-            )
-            self.db.add(report)
-            self.db.commit()
-            self.db.refresh(report)
-            # 报告主记录已保存；后续回测或保留数量清理失败不应抹去其编号。
-            self.report_id = report.id
-
-            # RFC-012: 建议回测快照（关联 report_id）
-            try:
-                from backend.services.backtest_service import BacktestService
-                bsvc = BacktestService(self.db)
-                actions = [
-                    {
-                        "fund_code": a.get("fund_code"),
-                        "fund_name": a.get("fund_name"),
-                        "action": a.get("action"),
-                        "change_pct": a.get("change_pct"),
-                    }
-                    for a in (result.get("actions") or [])
-                    if a.get("fund_code") and a.get("action")
-                ]
-                navs = {}
-                for fd in (result.get("per_fund_diagnosis") or []):
-                    # v3 使用 quant，兼容历史报告中的 quant_indicator。
-                    q = fd.get("quant") or fd.get("quant_indicator") or {}
-                    if fd.get("fund_code") and q.get("nav") is not None:
-                        navs[fd["fund_code"]] = q["nav"]
-                bsvc.record_advice(
-                    report_id=report.id,
-                    advice_date=self._today_cst(),
-                    actions=actions,
-                    fund_navs=navs,
-                )
-            except Exception as e:  # noqa: BLE001
-                self.db.rollback()
-                logger.warning("backtest record_advice failed in advisor job: %s", e)
-
-            # 清理旧报告，只保留最近 MAX_REPORTS 份
-            from sqlalchemy import desc
-            total = self.db.query(AdvisorReport).count()
-            if total > MAX_REPORTS:
-                to_delete = total - MAX_REPORTS
-                # 按(创建时间, id)倒序，跳过最新的 MAX_REPORTS 份，剩下的即最旧的待删记录
-                ids_to_delete = (
-                    self.db.query(AdvisorReport.id)
-                    .order_by(desc(AdvisorReport.created_at), desc(AdvisorReport.id))
-                    .offset(MAX_REPORTS)
-                    .all()
-                )
-                delete_ids = [r[0] for r in ids_to_delete[:to_delete]]
-                self.db.query(AdvisorReport).filter(
-                    AdvisorReport.id.in_(delete_ids)
-                ).delete(synchronize_session=False)
-                self.db.commit()
-                logger.info(
-                    "Cleaned %d old report(s) in advisor job, kept last %d", to_delete, MAX_REPORTS
-                )
-
-            logger.info("Advisor report saved (id=%s, model=%s) [from advisor job]", report.id, report.model_used)
-            self.report_id = report.id
-        except Exception as e:  # noqa: BLE001
-            self.db.rollback()
-            logger.warning("persist report failed in advisor job: category=%s", type(e).__name__)
+        self.report_id = save_report(self.db, result, self.model)
 
     # 为分析和保存失败提供不含模型正文的统一结果。
     def _failure_result(self, start_time: datetime, stage: str) -> dict:
@@ -179,8 +108,10 @@ class AdvisorJob:
         if not isinstance(assessment, str) or not assessment.strip():
             return self._failure_result(start_time, "analysis_shape")
         analysis_success = assessment != "无法分析"
-        # Check if fallback
-        is_fallback = ("无法分析" in assessment or "暂不可用" in assessment)
+        # 已保存和可用于决策是两件事，降级报告仍保留编号供用户查看。
+        is_fallback = ("无法分析" in assessment or "暂不可用" in assessment
+                       or bool((result.get("degradation") or {}).get("any"))
+                       or cross_validation_failed(result))
 
         # Step 1.5: 持久化报告到 advisor_report（与 POST /api/advisor/analyze 行为一致，
         # 让定时任务/手动 run-advisor 的报告也能在前端回溯、计入 RFC-012 回测命中率）

@@ -13,8 +13,8 @@ DB, cron and report hooks:
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
-from decimal import Decimal
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
@@ -27,6 +27,7 @@ ensure_engine_path()
 from engine.action_mapping import normalize_action_name
 from backend.models.advice_snapshot import AdviceSnapshot
 from backend.models.factor_hit_rate import FactorHitRate
+from backend.models.nav_history import FundNavHistory
 from backend.schemas.backtest import (
     AdviceRecord,
     FactorHitRateOut,
@@ -36,8 +37,42 @@ from backend.schemas.backtest import (
 
 logger = logging.getLogger(__name__)
 
-# Validation horizon (trading-ish days approximated by calendar days).
+# 建议日净值必须精确匹配，终点允许节假日或跨市场休市导致的有限顺延。
 VALIDATE_AFTER_DAYS = 20
+MAX_ALIGNMENT_DELAY_DAYS = 10
+MAX_LOOKBACK_DAYS = 90
+MAX_BATCH_SIZE = 256
+BENCHMARK_NAME = "沪深300"
+SHANGHAI = timezone(timedelta(hours=8))
+
+
+# 只采纳收盘已确定的历史日线，避免使用当日盘中价或仍处于十二小时缓存期的前日盘中价。
+def _last_completed_day() -> date:
+    now = datetime.now(SHANGHAI)
+    return now.date() - timedelta(days=2 if now.hour < 3 else 1)
+
+
+# 拒绝缺失、布尔、非有限或非正的净值和指数点位。
+def _positive_value(value) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+# 仅保留限定时间内的有效交易日，兼容行情接口和本地缓存返回的日期字符串。
+def _benchmark_dates(series: dict, first_day: date, last_day: date) -> dict[date, Decimal]:
+    closes = {}
+    for raw_day, raw_value in series.items():
+        try:
+            day = date.fromisoformat(raw_day)
+        except (TypeError, ValueError):
+            continue
+        value = _positive_value(raw_value)
+        if first_day <= day <= last_day and day.weekday() < 5 and value is not None:
+            closes[day] = value
+    return closes
 
 
 class BacktestService:
@@ -53,7 +88,7 @@ class BacktestService:
         actions: list[dict],
         fund_navs: dict[str, Decimal],
         benchmark_at: Decimal | None = None,
-        benchmark_name: str = "沪深300",
+        benchmark_name: str = BENCHMARK_NAME,
     ) -> int:
         """Write advice snapshots from a report's actions (RFC-012 §6).
 
@@ -91,96 +126,156 @@ class BacktestService:
 
     # ---------------- validate ----------------
 
-    @staticmethod
-    def _nav_before(after: date) -> date:
-        return after - timedelta(days=VALIDATE_AFTER_DAYS)
-
+    # 按固定建议日和首个共同到期日验证；缺少任一端数据时留待重试。
     def validate_due(self) -> int:
-        """Validate pending snapshots whose advice_date is >= VALIDATE_AFTER_DAYS old.
-
-        Computes the verdict using real market data:
-          - fund unit NAV at advice_date and today (from fund_nav_history)
-          - benchmark (沪深300) index level at both dates (from engine market_data)
-        Then persists fund_change_pct / benchmark_change_pct / verdict.
-        """
         from engine.backtest import validate_advice
 
-        due_date = date.today() - timedelta(days=VALIDATE_AFTER_DAYS)
+        completed = _last_completed_day()
+        earliest = completed - timedelta(days=MAX_LOOKBACK_DAYS)
+        due_date = completed - timedelta(days=VALIDATE_AFTER_DAYS)
+        # 一次批量取建议日的正式净值。旧记录、缺起点及未到期记录不触发行情补拉。
         pending = self.db.execute(
-            select(AdviceSnapshot).where(
+            select(AdviceSnapshot, FundNavHistory.unit_nav)
+            .join(FundNavHistory, (FundNavHistory.fund_code == AdviceSnapshot.fund_code)
+                  & (FundNavHistory.nav_date == AdviceSnapshot.advice_date))
+            .where(
                 AdviceSnapshot.status == "pending",
-                AdviceSnapshot.advice_date <= due_date,
+                AdviceSnapshot.advice_date.between(earliest, due_date),
+                FundNavHistory.unit_nav > 0,
             )
-        ).scalars().all()
+            .order_by(AdviceSnapshot.advice_date.desc(), AdviceSnapshot.id.desc())
+            .limit(MAX_BATCH_SIZE)
+        ).all()
         if not pending:
             return 0
 
-        # Benchmark (沪深300) closes per date -> {iso_date: close}
-        benchmark_series: dict[str, float] = self._fetch_benchmark_series()
+        closes = _benchmark_dates(self._fetch_benchmark_series(), earliest, completed)
+        eligible = [(row, nav) for row, nav in pending if row.advice_date in closes]
+        if not eligible:
+            return 0
+
+        # 仅查询本批涉及的基金和终点候选日期，避免逐行查询或引入额外外部数据源。
+        target_days = sorted({
+            row.advice_date + timedelta(days=VALIDATE_AFTER_DAYS + delay)
+            for row, _ in eligible for delay in range(MAX_ALIGNMENT_DELAY_DAYS + 1)
+        }.intersection(closes))
+        if not target_days:
+            return 0
+        history = self.db.execute(
+            select(FundNavHistory.fund_code, FundNavHistory.nav_date, FundNavHistory.unit_nav)
+            .where(
+                FundNavHistory.fund_code.in_({row.fund_code for row, _ in eligible}),
+                FundNavHistory.nav_date.in_(target_days),
+                FundNavHistory.unit_nav > 0,
+            )
+        )
+        navs = {(code, day): _positive_value(value) for code, day, value in history}
 
         validated = 0
-        for row in pending:
-            nav_before = self._nav_on(row.fund_code, row.advice_date)
-            nav_after = self._nav_on(row.fund_code, date.today())
-            bench_before = benchmark_series.get(row.advice_date.isoformat())
-            bench_after = benchmark_series.get(date.today().isoformat())
-
-            v = validate_advice(
-                row.action,
-                nav_before, nav_after,
-                Decimal(str(bench_before)) if bench_before is not None else None,
-                Decimal(str(bench_after)) if bench_after is not None else None,
-            )
+        for row, start_value in eligible:
+            nav_before = _positive_value(start_value)
+            due = row.advice_date + timedelta(days=VALIDATE_AFTER_DAYS)
+            deadline = due + timedelta(days=MAX_ALIGNMENT_DELAY_DAYS)
+            end_day = next((
+                day for day in target_days
+                if due <= day <= deadline and navs.get((row.fund_code, day)) is not None
+            ), None)
+            if nav_before is None or end_day is None:
+                continue
+            nav_after = navs[(row.fund_code, end_day)]
+            bench_before, bench_after = closes[row.advice_date], closes[end_day]
+            v = validate_advice(row.action, nav_before, nav_after, bench_before, bench_after)
             row.status = "validated"
-            row.validation_date = date.today()
+            row.validation_date = end_day
+            row.nav_at_advice = nav_before
             row.nav_at_validation = nav_after
-            row.benchmark_at_advice = Decimal(str(bench_before)) if bench_before is not None else None
-            row.benchmark_at_validation = Decimal(str(bench_after)) if bench_after is not None else None
+            row.benchmark_name = BENCHMARK_NAME
+            row.benchmark_at_advice = bench_before
+            row.benchmark_at_validation = bench_after
             row.fund_change_pct = v.fund_change_pct
             row.benchmark_change_pct = v.benchmark_change_pct
             row.relative_return = v.relative_return
             row.verdict = v.verdict
             validated += 1
 
-        self.db.commit()
+        if validated:
+            self.db.commit()
         logger.info("validate_due: validated %d advices", validated)
         return validated
 
+    # 只调用现有统一指数数据源一次，保留缓存，失败时不使用零收益替代。
     @staticmethod
     def _fetch_benchmark_series() -> dict[str, float]:
-        """浅300 daily closes keyed by ISO date (uses engine market_data with cache)."""
         try:
             import asyncio
             import httpx
             from engine.market_data import fetch_index_nav
 
+            # 在同步顾问任务的独立事件循环中复用现有异步行情接口。
             async def _run():
                 async with httpx.AsyncClient(timeout=15) as client:
-                    pts = await fetch_index_nav(client, "沪深300", limit=40, use_cache=True)
+                    pts = await fetch_index_nav(client, BENCHMARK_NAME, limit=MAX_LOOKBACK_DAYS + 1, use_cache=True)
                 return pts or []
 
+            # 同线程已有事件循环时不嵌套运行，也不创建无法等待的协程。
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                logger.warning("回测基准需由同步任务读取，本轮维持待验")
+                return {}
             pts = asyncio.run(_run())
             return {d: c for d, c in pts}
         except Exception as e:  # noqa: BLE001
-            logger.warning("benchmark fetch failed: %s", e)
+            logger.warning("读取回测基准失败，类型=%s", type(e).__name__)
             return {}
 
-    def _nav_on(self, fund_code: str, d: date) -> Decimal | None:
-        """Unit NAV of fund_code on or before date d."""
-        from backend.models.nav_history import FundNavHistory
-        row = self.db.execute(
-            select(FundNavHistory)
+    # 统一从数据库排除缺任一端基准的旧记录，只取统计需要的四列。
+    def _eligible_rows(self):
+        return self.db.execute(
+            select(AdviceSnapshot.action, AdviceSnapshot.verdict, AdviceSnapshot.advice_date, AdviceSnapshot.id)
             .where(
-                FundNavHistory.fund_code == fund_code,
-                FundNavHistory.nav_date <= d,
+                AdviceSnapshot.status == "validated",
+                AdviceSnapshot.benchmark_at_advice > 0,
+                AdviceSnapshot.benchmark_at_validation > 0,
             )
-            .order_by(FundNavHistory.nav_date.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-        return row.unit_nav if row else None
+        ).all()
 
-    # ---------------- refresh hit rates (recent-N validated samples) ----------------
+    # 写入滚动统计与只读反馈共用相同的日期顺序和动作归一化规则。
+    @staticmethod
+    def _buckets(rows):
+        buckets = {}
+        for row in sorted(rows, key=lambda item: (item.advice_date, item.id), reverse=True):
+            key = (normalize_action_name(row.action), "action")
+            buckets.setdefault(key, []).append(row)
+            buckets.setdefault(("all", "overall"), []).append(row)
+        return buckets
 
+    # 只借用缓存中的窗口长度，避免历史命中率在下次刷新前污染提示与前端统计。
+    def _clean_factor_rates(self, eligible_rows=None) -> list[FactorHitRateOut]:
+        from engine.backtest import summarize
+
+        factors = self.db.execute(
+            select(FactorHitRate).order_by(FactorHitRate.factor_key)
+        ).scalars().all()
+        if not factors:
+            return []
+        buckets = self._buckets(self._eligible_rows() if eligible_rows is None else eligible_rows)
+        results = []
+        for factor in factors:
+            rows = buckets.get((factor.factor_key, factor.action_type))
+            if not rows or not factor.rolling_window or factor.rolling_window <= 0:
+                continue
+            counts = summarize(rows[:factor.rolling_window])
+            results.append(FactorHitRateOut(
+                factor_key=factor.factor_key, action_type=factor.action_type,
+                rolling_window=factor.rolling_window, total=counts["directional"],
+                hits=counts["hits"], miss=counts["miss"], hit_rate=counts["hit_rate"],
+            ))
+        return results
+
+    # 在每个有效动作桶内重算滚动命中率。
     def refresh_hit_rates(self, rolling_window: int = 20) -> int:
         """按每个统计桶最近 N 条已验证建议重新计算命中率（RFC-012 §6）。
 
@@ -196,36 +291,12 @@ class BacktestService:
         ):
             raise ValueError("rolling_window must be a positive integer")
 
-        # We bucket primarily by action_type; factor dimension is filled from a
-        # per-report 'emphasis_factor' field if present in fund_code? No — keep simple:
-        # bucket by action, and also by a pseudo-factor 'all' for the overall rate.
-        validated_rows = self.db.execute(
-            select(AdviceSnapshot).where(AdviceSnapshot.status == "validated")
-        ).scalars().all()
-        validated_rows = sorted(
-            validated_rows,
-            key=lambda row: (row.advice_date, row.id),
-            reverse=True,
-        )
-
-        buckets: dict[tuple[str, str], list[AdviceSnapshot]] = {}
-        for r in validated_rows:
-            key = (normalize_action_name(r.action), "action")
-            buckets.setdefault(key, []).append(r)
-            # overall bucket
-            buckets.setdefault(("all", "overall"), []).append(r)
-
         from engine.backtest import summarize
 
+        buckets = self._buckets(self._eligible_rows())
         updated = 0
         for (factor_key, action_type), bucket_rows in buckets.items():
-            recent_rows = bucket_rows[:rolling_window]
-            s = summarize(
-                [
-                    type("V", (), {"verdict": row.verdict or "neutral"})
-                    for row in recent_rows
-                ]
-            )
+            s = summarize(bucket_rows[:rolling_window])
             hr = s["hit_rate"]
             row = self.db.execute(
                 select(FactorHitRate).where(
@@ -249,6 +320,7 @@ class BacktestService:
 
     # ---------------- feedback ----------------
 
+    # 只反馈有方向结论且基准可核验的样本。
     def get_feedback(self) -> FeedbackPayload:
         """Return calibrated confidence / action hit-rates for the next analysis (RFC-012 §7).
 
@@ -257,15 +329,11 @@ class BacktestService:
         (trend/risk/value/tech). So the feedback we render is action-level hit rates;
         per-view emphasis stays empty until real per-view judgment data is attached.
         """
-        rows = self.db.execute(select(FactorHitRate)).scalars().all()
-        # Action-level hit rates: reduces/increases with real samples.
-        action_hit_rates: dict[str, float] = {}
-        action_samples: dict[str, int] = {}
-        for r in rows:
-            if r.action_type in ("action",):
-                if r.hit_rate is not None:
-                    action_hit_rates[r.factor_key] = float(r.hit_rate)
-                action_samples[r.factor_key] = r.total or 0
+        action_hit_rates = {
+            rate.factor_key: float(rate.hit_rate)
+            for rate in self._clean_factor_rates()
+            if rate.action_type == "action" and rate.hit_rate is not None
+        }
 
         from engine.learning import build_feedback_prompt
 
@@ -276,19 +344,25 @@ class BacktestService:
             view_feedback=view_feedback,
             action_hit_rates=action_hit_rates,
             prompt_hint=hint,
-            has_evidence=bool(rows),
+            has_evidence=bool(action_hit_rates),
         )
 
     # ---------------- stats ----------------
 
+    # 单列缺基准的历史样本，不改写原记录，也不把它们并入命中率或覆盖率。
     def get_stats(self, limit: int = 20) -> BacktestStats:
         total = self.db.execute(select(func.count()).select_from(AdviceSnapshot)).scalar() or 0
         pending = self.db.execute(
             select(func.count()).select_from(AdviceSnapshot).where(AdviceSnapshot.status == "pending")
         ).scalar() or 0
-        validated_rows = self.db.execute(
-            select(AdviceSnapshot).where(AdviceSnapshot.status == "validated")
-        ).scalars().all()
+        validated_rows = self._eligible_rows()
+        excluded = 0
+        if total > pending + len(validated_rows):
+            # 仅在存在额外记录时区分已过期样本与缺基准的旧验证记录。
+            all_validated = self.db.execute(
+                select(func.count()).select_from(AdviceSnapshot).where(AdviceSnapshot.status == "validated")
+            ).scalar() or 0
+            excluded = max(0, all_validated - len(validated_rows))
 
         hits = sum(1 for r in validated_rows if r.verdict == "hit")
         miss = sum(1 for r in validated_rows if r.verdict == "miss")
@@ -314,20 +388,28 @@ class BacktestService:
                 if d["directional"] else None
             )
 
-        factors = self.db.execute(
-            select(FactorHitRate).order_by(FactorHitRate.factor_key)
-        ).scalars().all()
-        factor_rates = [FactorHitRateOut.model_validate(f) for f in factors]
+        factor_rates = self._clean_factor_rates(validated_rows)
 
         recent = self.db.execute(
             select(AdviceSnapshot).order_by(AdviceSnapshot.id.desc()).limit(limit)
         ).scalars().all()
-        recent_records = [AdviceRecord.model_validate(r) for r in recent]
+        recent_records = []
+        for row in recent:
+            record = AdviceRecord.model_validate(row)
+            if row.status == "validated" and (
+                _positive_value(row.benchmark_at_advice) is None
+                or _positive_value(row.benchmark_at_validation) is None
+            ):
+                record.excluded_missing_benchmark = True
+                record.verdict = record.relative_return = record.benchmark_change_pct = None
+            recent_records.append(record)
 
         return BacktestStats(
             total_advice=total,
             pending=pending,
             validated=len(validated_rows),
+            excluded_missing_benchmark=excluded,
+            benchmark_name=BENCHMARK_NAME,
             directional=directional,
             hits=hits,
             miss=miss,

@@ -459,6 +459,7 @@ class GlobalConfidence:
     breakdown: Dict[str, float] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     suggestion: str = ""
+    cross_validation_status: str = "skipped"  # passed / rejected / failed / skipped
 
 
 @dataclass

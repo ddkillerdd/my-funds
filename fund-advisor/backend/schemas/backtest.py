@@ -17,6 +17,8 @@ class AdviceRecord(BaseModel):
     change_pct: Optional[Decimal] = None
     status: str = "pending"
     validation_date: Optional[date] = None
+    benchmark_name: Optional[str] = None
+    excluded_missing_benchmark: bool = False
     fund_change_pct: Optional[Decimal] = None
     benchmark_change_pct: Optional[Decimal] = None
     relative_return: Optional[Decimal] = None
@@ -41,6 +43,9 @@ class BacktestStats(BaseModel):
     total_advice: int = 0
     pending: int = 0
     validated: int = 0
+    excluded_missing_benchmark: int = 0
+    benchmark_name: str = "沪深300"
+    benchmark_scope: str = "统一市场对照，不代表各基金的跟踪指数或实际费后收益"
     directional: int = 0
     hits: int = 0
     miss: int = 0

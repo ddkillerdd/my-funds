@@ -265,21 +265,15 @@ class NavService:
 
     def get_nav_status(self) -> dict:
         """Get latest NAV update status."""
-        # Get the latest NAV date across all funds
-        latest = self.db.execute(
-            select(func.max(FundNavHistory.nav_date))
-        ).scalar()
-
-        # Count funds with NAV
-        total_funds = self.db.execute(
-            select(func.count(distinct(FundHolding.fund_code)))
-            .where(FundHolding.status == 1)
-        ).scalar()
-
-        funds_with_nav = self.db.execute(
-            select(func.count(distinct(Fund.fund_code)))
-            .where(Fund.latest_nav.isnot(None))
-        ).scalar()
+        # 分子、分母和日期都限于相同的有效持仓，同代码跨平台只计一次。
+        held = select(FundHolding.fund_code).where(FundHolding.status == 1).distinct().subquery()
+        total_funds, funds_with_nav, latest = self.db.execute(
+            select(func.count(held.c.fund_code), func.count(Fund.fund_code), func.max(Fund.latest_nav_date))
+            .select_from(held).outerjoin(
+                Fund, (Fund.fund_code == held.c.fund_code) & (Fund.latest_nav > 0)
+                & Fund.latest_nav_date.isnot(None)
+            )
+        ).one()
 
         return {
             "latest_nav_date": str(latest) if latest else None,

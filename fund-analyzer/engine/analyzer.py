@@ -85,6 +85,91 @@ logger = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
 
 
+# 只接受有限的实数，避免布尔值、字符串和非有限数进入置信度与完整度计算。
+def _finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+# 校验模型输出的分值，不把越界值裁剪成有效判断。
+def _valid_score(value: Any, upper: int = 1) -> bool:
+    return _finite_number(value) and 0 <= value <= upper
+
+
+# 只接收具备必要诊断内容、各级分值合法的模型回应。
+def _checked_diagnosis(raw: str, role: str) -> Optional[dict]:
+    data = parse_json_response(raw)
+    if not data or validate_diagnosis_json(data, role) or not _valid_score(data.get("confidence")):
+        return None
+    if role == "debate":
+        if not _valid_score(data["consensus_level"]) or not _valid_score(data["health_score"], 100):
+            return None
+        reliability = data.get("model_reliability", {})
+        if not isinstance(reliability, dict) or not all(_valid_score(x) for x in reliability.values()):
+            return None
+    else:
+        for item in data["diagnosis"]:
+            if not isinstance(item, dict) or not _valid_score(item.get("confidence")):
+                return None
+    return data
+
+
+# 按实际计算窗口核对决策所需的数据，货币基金不参与技术面分析。
+def _required_indicators(qi: QuantIndicators) -> dict[str, bool]:
+    checks = {"current_mv": _finite_number(qi.current_mv) and qi.current_mv >= 0}
+    if qi.is_money_fund:
+        return checks
+    days = qi.nav_history_days
+    checks.update(
+        nav=_finite_number(qi.current_nav) and qi.current_nav > 0,
+        nav_date=isinstance(qi.current_nav_date, str) and bool(qi.current_nav_date.strip()),
+        nav_history=days >= 20,
+    )
+    if days < 20:
+        return checks
+
+    # 与 quant.py 的计算窗口一致。基准、索提诺等可选指标不影响完整度。
+    volatility = qi.risk.annual_volatility_pct
+    checks.update(
+        trend_strength=_valid_score(qi.trend.trend_strength, 100),
+        ma_status=qi.trend.ma_status in ("above_all", "above_short", "mixed", "below_short", "below_all"),
+        rsi=_valid_score(qi.momentum.rsi_14, 100),
+        volatility=_finite_number(volatility) and volatility >= 0,
+        max_drawdown=_finite_number(qi.risk.max_drawdown_pct),
+        current_drawdown=_finite_number(qi.risk.current_drawdown_pct),
+    )
+    if days >= 26:
+        checks["macd_signal"] = bool(qi.macd.signal and qi.macd.signal != "unknown")
+    # 夏普需要至少 30 个收益样本；零波动时该比率没有定义。
+    if days >= 31 and volatility != 0:
+        checks["sharpe"] = _finite_number(qi.efficiency.sharpe_ratio)
+    if days > 60:
+        checks["annual_return"] = _finite_number(qi.returns.annual_return_pct)
+    # 年化收益与近一年收益口径不同，后者是方向模型所用的 252 个区间真实涨跌幅。
+    if days >= 253:
+        checks["return_1y"] = _finite_number(qi.returns.return_1y_pct)
+    return checks
+
+
+# 逐基金累计应有与实际具备的指标，缺项保留在引擎内，接口仅输出比例与降级步骤。
+def _measure_completeness(report: AnalysisReport, degraded_steps: List[str]) -> Completeness:
+    result = Completeness(data_quality_label=report.ground_truth.overall_data_quality)
+    for fd in report.per_fund_diagnosis:
+        checks = _required_indicators(fd.ground_truth)
+        missing = [name for name, valid in checks.items() if not valid]
+        result.total_indicators_expected += len(checks)
+        result.total_indicators_computed += len(checks) - len(missing)
+        if missing:
+            result.missing_indicators.append({"fund_code": fd.fund_code, "fields": missing})
+            step = f"quant_{fd.fund_code}"
+            fd.degraded = True
+            fd.degraded_steps.append(step)
+            degraded_steps.append(step)
+    if result.total_indicators_expected:
+        pct = result.total_indicators_computed * 100 / result.total_indicators_expected
+        result.completeness_pct = min(99.9, round(pct, 1)) if result.missing_indicators else 100.0
+    return result
+
+
 class Analyzer:
     """Main analysis engine."""
 
@@ -111,6 +196,7 @@ class Analyzer:
                 return candidate
         return current_model
 
+    # 编排各基金的量化分析、模型解读与交叉验证，汇总质量和降级状态。
     def analyze(self, portfolio: PortfolioInput) -> AnalysisReport:
         """
         Run complete analysis pipeline.
@@ -365,17 +451,16 @@ class Analyzer:
         # ==========================================================
         if len(degraded_steps_all) < self.llm.call_count * 0.5:
             # Worth doing cross-validation
-            cf = self._cross_validate(report, per_fund_qi, portfolio.holdings)
-            if cf:
-                report.confidence = cf
+            report.confidence = self._cross_validate(report, per_fund_qi, portfolio.holdings)
         else:
             report.confidence = GlobalConfidence(
-                overall=0.3,
-                overall_label="低可信度",
-                breakdown={"data_quality": 0.8, "analysis_consistency": 0.3, "model_capability": 0.3},
-                warnings=["大量LLM调用失败，使用降级分析"],
-                suggestion="建议稍后重试或以量化指标为主要参考",
+                cross_validation_status="skipped",
+                overall_label="未交叉验证",
+                warnings=["可供交叉验证的分析不足，已跳过验证"],
+                suggestion="请核对数据和模型分析状态",
             )
+        if report.confidence.cross_validation_status != "passed":
+            degraded_steps_all.append("cross_val")
 
         # ==========================================================
         # Step 5: Assemble meta fields
@@ -389,22 +474,7 @@ class Analyzer:
         report.llm_failure_count = self.llm.failure_count
         report.llm_fallback_count = self.llm.fallback_count
 
-        # Completeness
-        total_expected = len(active_funds) * 10  # ~10 indicator categories per fund
-        total_computed = sum(
-            1 for fd in report.per_fund_diagnosis
-            for attr in dir(fd.ground_truth.trend)
-            if not attr.startswith("_")
-        )
-        report.completeness = Completeness(
-            total_indicators_computed=total_computed,
-            total_indicators_expected=total_computed,  # approximate
-            completeness_pct=100.0 - (len(per_fund_qi[0].all_notes) * 3) if per_fund_qi else 100.0,
-            data_quality_label=report.ground_truth.overall_data_quality,
-        )
-
-        if total_computed > 0:
-            report.completeness.completeness_pct = min(100, round(total_computed / total_computed * 100, 1))
+        report.completeness = _measure_completeness(report, degraded_steps_all)
 
         # Degradation
         impact = "none"
@@ -413,7 +483,7 @@ class Analyzer:
             impact = "severe" if ratio > 0.5 else "moderate" if ratio > 0.25 else "minor"
         report.degradation = Degradation(
             any_degraded=len(degraded_steps_all) > 0,
-            degraded_steps=list(set(degraded_steps_all)),
+            degraded_steps=list(dict.fromkeys(degraded_steps_all)),
             impact=impact,
         )
 
@@ -429,6 +499,7 @@ class Analyzer:
     #  PRIVATE METHODS
     # ==========================================================
 
+    # 分别校验四个视角的解读，未取得有效诊断时沿用量化降级路径。
     def _analyze_4_views(self, qi: QuantIndicators) -> Dict[str, Any]:
         """Run 4 independent viewpoint analyses — each possibly with a different model.
 
@@ -458,7 +529,7 @@ class Analyzer:
                 raw = self.llm.call(prompt, temperature=0.3, max_tokens=3072, json_mode=True,
                                      step_label=f"trend_{qi.fund_code}_fb", model=trend_fallback)
                 model_sources["trend"] = trend_fallback
-            data = parse_json_response(raw)
+            data = _checked_diagnosis(raw, "trend")
             if data:
                 results["trend"] = TrendViewDiagnosis(
                     overall_score=_vs["trend"],
@@ -502,7 +573,7 @@ class Analyzer:
                 raw = self.llm.call(prompt, temperature=0.3, max_tokens=3072, json_mode=True,
                                      step_label=f"risk_{qi.fund_code}_fb", model=risk_fallback)
                 model_sources["risk"] = risk_fallback
-            data = parse_json_response(raw)
+            data = _checked_diagnosis(raw, "risk")
             if data:
                 results["risk"] = RiskViewDiagnosis(
                     overall_score=_vs["risk"],
@@ -545,7 +616,7 @@ class Analyzer:
                 raw = self.llm.call(prompt, temperature=0.2, max_tokens=3072, json_mode=True,
                                      step_label=f"value_{qi.fund_code}_fb", model=value_fallback)
                 model_sources["value"] = value_fallback
-            data = parse_json_response(raw)
+            data = _checked_diagnosis(raw, "value")
             if data:
                 results["value"] = ValueViewDiagnosis(
                     overall_score=_vs["value"],
@@ -585,7 +656,7 @@ class Analyzer:
                 raw = self.llm.call(prompt, temperature=0.3, max_tokens=3072, json_mode=True,
                                      step_label=f"tech_{qi.fund_code}_fb", model=tech_fallback)
                 model_sources["tech"] = tech_fallback
-            data = parse_json_response(raw)
+            data = _checked_diagnosis(raw, "technical")
             if data:
                 results["technical"] = TechnicalViewDiagnosis(
                     overall_score=_vs["tech"],
@@ -650,6 +721,7 @@ class Analyzer:
 
         return "sideways"
 
+    # 汇总经校验的模型解读，保留量化动作的唯一决策权。
     def _debate_synthesis(
         self,
         qi: QuantIndicators,
@@ -709,7 +781,7 @@ class Analyzer:
                                      step_label=f"debate_{qi.fund_code}_fb", model=debate_fallback)
                 debate_model_used = debate_fallback
 
-            data = parse_json_response(raw)
+            data = _checked_diagnosis(raw, "debate")
 
             if data:
                 raw_action = data.get("action") or {}
@@ -1034,6 +1106,7 @@ class Analyzer:
 
 
 
+    # 保留明确的否决结论，只有调用异常或结果不合规时才尝试备用模型。
     def _cross_validate(
         self,
         report: AnalysisReport,
@@ -1041,19 +1114,12 @@ class Analyzer:
         holdings: List[FundHolding],
     ) -> GlobalConfidence:
         """Cross-validate the full report for contradictions and hallucinations."""
-        # Build full report text
-        report_text = json.dumps(report.__dict__, default=str, ensure_ascii=False, indent=2)
-        # Truncate if too long
-        if len(report_text) > 8000:
-            report_text = report_text[:8000] + "\n... (truncated)"
-
-        # Build all fact cards
-        fact_cards = []
-        for qi in per_fund_qi:
-            fact_cards.append(build_fact_card(qi))
-        all_facts = "\n\n---\n\n".join(fact_cards)
-
         try:
+            # 准备材料失败时也必须给出明确的验证状态，保留此前已完成的分析。
+            report_text = json.dumps(report.__dict__, default=str, ensure_ascii=False, indent=2)
+            if len(report_text) > 8000:
+                report_text = report_text[:8000] + "\n... (truncated)"
+            all_facts = "\n\n---\n\n".join(build_fact_card(qi) for qi in per_fund_qi)
             prompt = build_cross_validation_prompt(report_text, all_facts)
             # 交叉验证只使用统一配置中的模型，禁止回退到代码内过期模型。
             crossval_primary = self.llm.config.model_assignments.get(
@@ -1063,50 +1129,45 @@ class Analyzer:
             crossval_fallback = self._configured_fallback_model(crossval_primary)
             if crossval_fallback != crossval_primary:
                 crossval_models.append(crossval_fallback)
-            raw = None
-            data = None
-            last_err: Optional[Exception] = None
             for m in crossval_models:
                 try:
                     raw = self.llm.call(prompt, temperature=0.0, max_tokens=3072, json_mode=True,
                                         step_label="cross_val", model=m)
-                    data = parse_json_response(raw)
-                    if data:
-                        break
-                except Exception as e1:  # noqa: BLE001
-                    last_err = e1
-                    logger.warning(f"Cross-validation model {m} failed: {e1}")
-            if not data:
-                raise ValueError(f"All cross-val models failed: {last_err}")
+                    data = parse_json_response(raw) or {}
+                    score = data.get("adjusted_overall_confidence")
+                    accepted = data.get("overall_audit_pass")
+                    if not _valid_score(score) or not isinstance(accepted, bool):
+                        raise ValueError("交叉验证缺少有效分值或审核结论")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("交叉验证候选失败，异常类别=%s", type(exc).__name__)
+                    continue
 
-            if data:
+                passed = accepted and score > 0.4
                 return GlobalConfidence(
-                    overall=data.get("adjusted_overall_confidence", 0.5),
+                    cross_validation_status="passed" if passed else "rejected",
+                    overall=score,
                     overall_label=(
-                        "高可信度" if data.get("adjusted_overall_confidence", 0) > 0.75
-                        else "中等可信" if data.get("adjusted_overall_confidence", 0) > 0.5
-                        else "低可信度" if data.get("adjusted_overall_confidence", 0) > 0.3
-                        else "极低可信度"
+                        "交叉验证未通过" if not passed
+                        else "高可信度" if score > 0.75
+                        else "中等可信" if score > 0.5
+                        else "低可信度"
                     ),
                     breakdown={
                         "data_quality": 0.8,
-                        "analysis_consistency": data.get("adjusted_overall_confidence", 0.5),
+                        "analysis_consistency": score,
                         "model_capability": 0.65,
                     },
                     warnings=data.get("warnings", []),
-                    suggestion="",
+                    suggestion="" if passed else "请复核未通过交叉验证的分析",
                 )
-            else:
-                raise ValueError("Failed to parse JSON")
-        except Exception as e:
-            logger.warning(f"Cross-validation failed: {e}")
-            return GlobalConfidence(
-                overall=0.45,
-                overall_label="中等可信",
-                breakdown={"data_quality": 0.8, "analysis_consistency": 0.45, "model_capability": 0.6},
-                warnings=["交叉验证LLM调用失败"],
-                suggestion="",
-            )
+        except Exception as exc:
+            logger.warning("交叉验证准备失败，异常类别=%s", type(exc).__name__)
+        return GlobalConfidence(
+            cross_validation_status="failed",
+            overall_label="交叉验证失败",
+            warnings=["交叉验证未取得有效结论"],
+            suggestion="请稍后重新核验",
+        )
 
     def _build_historical_comparison(
         self,

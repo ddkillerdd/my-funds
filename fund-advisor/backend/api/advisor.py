@@ -1,8 +1,7 @@
 """Advisor API endpoints - AI-powered portfolio analysis with persistence."""
 
 import json
-import logging
-from datetime import date, datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy.orm import Session
@@ -12,18 +11,20 @@ from backend.database import get_db
 from backend.models.advisor_report import AdvisorReport
 from backend.schemas.purchase_confirmation import PurchaseConfirmation
 
-logger = logging.getLogger(__name__)
-
 router = APIRouter()
-
-# 最大保留报告数（超过时删除最旧的）
-MAX_REPORTS = 30
 
 CST = timezone(timedelta(hours=8))
 
 
+# 展示旧报告时修正已知的交叉验证误判，只改变返回值。
 def _patch_report_actions(data: dict) -> dict:
-    """补全 actions 中空的 fund_name（兼容旧报告）。"""
+    """补全基金名称，阻止交叉验证失败的历史建议显示为可执行。"""
+    from backend.services.execution_policy import cross_validation_failed, fail_closed_execution_policy
+    if cross_validation_failed(data):
+        data = fail_closed_execution_policy(data, "cross_validation_failed")
+        verdict = data.get("debate_verdict")
+        if isinstance(verdict, dict):
+            verdict["passed"] = False
     if not data.get('actions'):
         return data
     fund_names = {fd.get('fund_code'): fd.get('fund_name', fd.get('fund_code', ''))
@@ -55,65 +56,12 @@ def analyze_portfolio(
     from backend.services.advisor_service import AdvisorService
     result = AdvisorService(db).analyze(model=model, engine=engine)
 
-    # Persist to database
-    report = AdvisorReport(
-        report_json=json.dumps(result, ensure_ascii=False),
-        model_used=result.get("model", model),
-    )
-    db.add(report)
-    db.commit()
-    db.refresh(report)
-
-    # RFC-012: 建议回测快照（报告已入库，可关联 report_id）
-    try:
-        from backend.services.backtest_service import BacktestService
-        bsvc = BacktestService(db)
-        # 从已保存的报告 JSON 里提取 actions + 建议时净值，写入 advice_snapshot
-        saved = json.loads(report.report_json)
-        actions = [
-            {
-                "fund_code": a.get("fund_code"),
-                "fund_name": a.get("fund_name"),
-                "action": a.get("action"),
-                "change_pct": a.get("change_pct"),
-            }
-            for a in (saved.get("actions") or [])
-            if a.get("fund_code") and a.get("action")
-        ]
-        # 建议时净值：用报告里的 per_fund_diagnosis 或回退到净值表
-        navs = {}
-        for fd in (saved.get("per_fund_diagnosis") or []):
-            # v3 使用 quant，兼容历史报告中的 quant_indicator。
-            q = fd.get("quant") or fd.get("quant_indicator") or {}
-            if fd.get("fund_code") and q.get("nav") is not None:
-                navs[fd["fund_code"]] = q["nav"]
-        bsvc.record_advice(
-            report_id=report.id,
-            advice_date=date.today(),
-            actions=actions,
-            fund_navs=navs,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("backtest record_advice failed: %s", e)
-
-    # 清理旧报告，只保留最近的 MAX_REPORTS 份
-    total = db.query(AdvisorReport).count()
-    if total > MAX_REPORTS:
-        to_delete = total - MAX_REPORTS
-        ids_to_delete = (
-            db.query(AdvisorReport.id)
-            .order_by(AdvisorReport.created_at.asc())
-            .limit(to_delete)
-            .all()
-        )
-        delete_ids = [r[0] for r in ids_to_delete]
-        db.query(AdvisorReport).filter(AdvisorReport.id.in_(delete_ids)).delete(synchronize_session=False)
-        db.commit()
-        logger.info(f"Cleaned {to_delete} old report(s), kept last {MAX_REPORTS}")
-
-    logger.info(f"Advisor report saved (id={report.id}, model={report.model_used})")
-    # 新生成报告也立即返回主键，方便用户当天回填实际执行金额。
-    result["report_id"] = report.id
+    # 与定时入口共享持久化和截断保护，失败不返回未经保存的候选。
+    from backend.services.report_store import save_report
+    report_id = save_report(db, result, model)
+    if report_id is None:
+        raise HTTPException(status_code=503, detail="本次报告保存失败，请勿依据旧报告操作")
+    result["report_id"] = report_id
     return result
 
 
@@ -248,6 +196,13 @@ def preview_report_mail(report_id: int, db: Session = Depends(get_db)):
         if original_gate:
             try:
                 saved = apply_execution_policy_from_db(db, saved, now=clock)
+                # 复算会将零金额标记为无变动；原被拦截的建议仍须说明原因，且不能解封。
+                for original, checked in zip(actions, saved["actions"]):
+                    if original.get("policy_status") == "blocked":
+                        checked.update(
+                            action_amount=0.0, policy_status="blocked",
+                            policy_reasons=original.get("policy_reasons"),
+                        )
                 rechecked = True
             except Exception:
                 saved = fail_closed_execution_policy(saved, "budget_not_rechecked")
@@ -256,15 +211,38 @@ def preview_report_mail(report_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="报告格式异常，无法生成安全预览") from None
 
 
-@router.get("/purchase-options/public", summary="只读查询当前四只持仓的公开销售状态，不确认账户可买")
-def public_purchase_options(db: Session = Depends(get_db)):
+@router.get("/purchase-options/public", summary="只读查询持仓或扩展观察池的公开销售状态")
+def public_purchase_options(db: Session = Depends(get_db), include_research: bool = False):
     """只读取有效持仓代码和固定公开来源，不读取账户凭据或写入渠道快照。"""
     from backend.models.holding import FundHolding
     from backend.services.public_purchase_source import fetch_current_public_options
+    from backend.services.research_pool import RESEARCH_CODES, research_watchlist
 
     rows = db.query(FundHolding.fund_code).filter(FundHolding.status == 1).distinct().all()
+    held = {row[0] for row in rows}
+    codes = RESEARCH_CODES if include_research else held
+    items = fetch_current_public_options(codes)
+    if include_research:
+        from backend.services.research_metrics import get_research_metrics
+        from backend.services.purchase_channel_service import estimate_subscription
+        watch = {x["fund_code"]: x for x in research_watchlist(held)}
+        names = {x["fund_code"]: x["fund_name"] for x in research_watchlist([])}
+        metrics = get_research_metrics(codes)
+        for item in items:
+            code = item["fund_code"]
+            item.update(watch.get(code, {}), is_holding=code in held, metrics=metrics.get(code))
+            item.setdefault("fund_name", names[code])
+            # 按公开日限额与20元上限取小，仅作费用示例，不生成账户付款指令。
+            cap = item.get("public_daily_limit_rmb")
+            amount = 20 if cap is None else min(20, cap)
+            minimum = item.get("min_purchase_rmb")
+            rate = item.get("subscription_fee_rate_pct")
+            if (item["purchase_status"] in {"open", "limited"} and not item.get("error_kind")
+                    and (item["purchase_status"] != "limited" or cap is not None)
+                    and minimum is not None and 0 < minimum <= amount and rate is not None):
+                item["fee_example"] = estimate_subscription(amount, rate)
     return {
-        "items": fetch_current_public_options([row[0] for row in rows]),
+        "items": items,
         "readonly": True, "account_verified": False, "is_trade_instruction": False,
         "message": "仅为公开渠道线索；账户资格、实际优惠和剩余额度仍需下单前确认。",
     }

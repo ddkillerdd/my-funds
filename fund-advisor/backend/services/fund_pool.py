@@ -27,7 +27,7 @@ _DEFAULT_PAGE_SIZE = 200
 _PRESET_CANDIDATES = [
     ("000311", "景顺长城沪深300增强", "指数"),
     ("161725", "招商中证白酒指数", "指数"),
-    ("018044", "广发高端制造股票", "股票"),
+    ("018044", "天弘纳斯达克100指数(QDII)C", "QDII"),
     ("005827", "易方达蓝筹精选混合", "混合"),
     ("110011", "易方达优质精选混合", "混合"),
     ("003096", "中欧医疗健康混合A", "混合"),
@@ -166,6 +166,7 @@ class FundPoolService:
         ).scalar_one_or_none()
         return self._to_dict(row) if row else None
 
+    # 旧记录的 1 来自历史默认值，缺少核实证据，不能继续展示为开放申购。
     def _to_dict(self, r: FundCandidate) -> dict:
         return {
             "fund_code": r.fund_code,
@@ -177,10 +178,11 @@ class FundPoolService:
             "latest_nav": float(r.latest_nav) if r.latest_nav is not None else None,
             "nav_change_pct": float(r.nav_change_pct) if r.nav_change_pct is not None else None,
             "label": r.label,
-            "open_apply": bool(r.open_apply),
+            "open_apply": False if r.open_apply == 0 else None,
         }
 
 
+# 排行接口只提供候选信息，无法证明申购状态或账户资格。
 def _parse_rank(text: str, fund_type: Optional[str] = None) -> list:
     """解析天天基金排行接口 JSONP -> 候选行列表(可附基金类型)。"""
     import json
@@ -234,8 +236,6 @@ def _parse_rank(text: str, fund_type: Optional[str] = None) -> list:
                     break
             except Exception:  # noqa: BLE001
                 continue
-        # 开放申购标记(部分行含 1=开放)
-        open_apply = 1
         rows.append({
             "fund_code": code,
             "fund_name": name,
@@ -243,7 +243,7 @@ def _parse_rank(text: str, fund_type: Optional[str] = None) -> list:
             "nav_change_pct": change_pct,
             "inception_date": inception,
             "scale": scale,
-            "open_apply": open_apply,
+            "open_apply": None,
             "label": None,
             "fund_type": fund_type,
             "style": None,
