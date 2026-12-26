@@ -66,11 +66,13 @@ def get_available_capital(db: Session) -> Optional[float]:
     优先新 key; 旧 total_capital_rmb 存在时作为回退(无新 key)。
     """
     raw = get_config(db, KEY_AVAILABLE_CAPITAL)
-    if raw:
+    if raw is not None:
+        from backend.services.purchase_channel_service import floor_money
         try:
-            return float(Decimal(str(raw).strip()))
-        except Exception:
-            logger.warning("available_capital_rmb 配置值非法: %r", raw)
+            return float(floor_money(raw))
+        except ValueError:
+            logger.warning("可用增量资金配置无效，暂停新增付款")
+            return 0.0
     # 无新配置 → 回退旧 total_capital(旧语义即“愿投入总盘子”)
     return get_total_capital(db)
 

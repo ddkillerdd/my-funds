@@ -70,7 +70,7 @@ def get_latest_report(
     db: Session = Depends(get_db),
 ):
     """Get the latest persisted analysis report."""
-    report = db.query(AdvisorReport).order_by(desc(AdvisorReport.created_at)).first()
+    report = db.query(AdvisorReport).order_by(desc(AdvisorReport.created_at), desc(AdvisorReport.id)).first()
     if not report:
         return {
             "found": False,
@@ -88,6 +88,7 @@ def get_latest_report(
     data = _patch_report_actions(data)
     return {
         "found": True,
+        "report_id": report.id,
         "report": data,
         "generated_at": _to_cst(report.created_at),
         "model": report.model_used,
@@ -104,7 +105,7 @@ def list_reports(
     total = db.query(AdvisorReport).count()
     rows = (
         db.query(AdvisorReport.id, AdvisorReport.model_used, AdvisorReport.created_at)
-        .order_by(desc(AdvisorReport.created_at))
+        .order_by(desc(AdvisorReport.created_at), desc(AdvisorReport.id))
         .offset(skip)
         .limit(limit)
         .all()
@@ -145,6 +146,7 @@ def get_report_by_id(
     data = _patch_report_actions(data)
     return {
         "found": True,
+        "report_id": report.id,
         "report": data,
         "generated_at": _to_cst(report.created_at),
         "model": report.model_used,
@@ -158,7 +160,7 @@ def advisor_status(db: Session = Depends(get_db)):
     settings = get_settings()
 
     # Check if there's a persisted report
-    last_report = db.query(AdvisorReport).order_by(desc(AdvisorReport.created_at)).first()
+    last_report = db.query(AdvisorReport).order_by(desc(AdvisorReport.created_at), desc(AdvisorReport.id)).first()
 
     return {
         "configured": bool(settings.NEWAPI_BASE_URL and settings.NEWAPI_API_KEY),

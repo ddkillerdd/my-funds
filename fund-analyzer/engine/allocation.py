@@ -30,9 +30,9 @@
         ideal_i   = T × target_weight_i          # 目标持有金额
         add_i     = ideal_i − current_mv_i        # >0 需加仓 / <0 需减仓
     若 Σ max(add_i,0) ≤ available_capital:
-        → 全部满足 (减仓基金释放现金回笼)
+        → 全部满足，拟赎回资金不计入可用现金
     否则:
-        → 可用资金不足, 按 ideal_i(风险调整后) 比例压缩正加仓部分
+        → 可用资金不足，按正加仓缺口等比例压缩并向下取整到分
     输出:
         target_amount_i = ideal_i (压缩后)
         action_amount_i = add_i   (压缩后, >0 加 / <0 减)
@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal, ROUND_DOWN
 from typing import Dict, List, Optional
 
 
@@ -59,9 +60,13 @@ def fit_target_weights_to_budget(
     current = {code: float(current_weight.get(code, 0.0) or 0.0) for code in codes}
     desired: Dict[str, float] = {}
     for code in codes:
-        raw = target_weight[code] if code in target_weight else current[code]
+        raw = target_weight.get(code)
+        if raw is None:
+            raw = current[code]
+        if isinstance(raw, bool):
+            raise ValueError("目标权重不能为布尔值")
         try:
-            weight = float(raw or 0.0)
+            weight = float(raw)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"基金 {code} 的目标权重不是有效数字: {raw!r}") from exc
         if not math.isfinite(weight) or weight < -1e-9 or weight > 1.0 + 1e-9:
@@ -74,7 +79,7 @@ def fit_target_weights_to_budget(
     if sum(desired.values()) <= 1.0 + 1e-9:
         return desired
 
-    # 当前现金、减仓释放的仓位共同构成可用于新增仓位的预算。
+    # 这里只协调目标权重，实付金额另受已到账现金约束。
     released = sum(max(current[code] - desired[code], 0.0) for code in codes)
     increase = sum(max(desired[code] - current[code], 0.0) for code in codes)
     budget = max(0.0, 1.0 - current_sum) + released
@@ -103,7 +108,7 @@ def allocate_incremental_capital(
         current_mv:      {fund_code: 现有持仓市值(元)}
         target_weight:   {fund_code: 目标权重(十进制 0~1)}, 已由方向+波动率目标算出
         available_capital: 用户本次可用增量资金(元)  [None/<=0 时退化为纯持仓口径]
-        current_weight:  {fund_code: 当前权重} (可选, 目标缺失时维持现有金额)
+        current_weight:  兼容旧签名，现值优先，不沿用加钱前的持仓比例
 
     Returns:
         {
@@ -132,8 +137,10 @@ def allocate_incremental_capital(
             "notes": ["无持仓"],
         }
 
-    available = float(available_capital) if available_capital and available_capital > 0 else 0.0
+    available = cash_to_cents(available_capital) / 100
     current_mv = {k: float(v or 0) for k, v in current_mv.items()}
+    if any(not math.isfinite(v) or v < 0 for v in current_mv.values()):
+        raise ValueError("持仓市值异常，不能分配资金")
     cur_sum = sum(current_mv.values())
     total_scale = cur_sum + available
 
@@ -148,11 +155,14 @@ def allocate_incremental_capital(
     safe_target_weight: Dict[str, float] = {}
     for c in codes:
         # 显式传入的 0 表示清仓；完全缺失时才参考当前权重。
-        raw_weight = target_weight[c] if c in target_weight else (
-            current_weight.get(c, 0.0) if current_weight else 0.0
-        )
+        unchanged = current_mv[c] / total_scale if total_scale else 0.0
+        raw_weight = target_weight.get(c)
+        if raw_weight is None:
+            raw_weight = unchanged
+        if isinstance(raw_weight, bool):
+            raise ValueError("目标权重不能为布尔值")
         try:
-            tw = float(raw_weight or 0.0)
+            tw = float(raw_weight)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"基金 {c} 的目标权重不是有效数字: {raw_weight!r}") from exc
         if not math.isfinite(tw) or tw < -1e-9 or tw > 1.0 + 1e-9:
@@ -175,45 +185,55 @@ def allocate_incremental_capital(
         ideal[c] = total_scale * tw
         add[c] = ideal[c] - current_mv[c]      # >0 加仓 / <0 减仓
 
-    # 汇总需加仓部分；已确认的减仓金额可以作为轮换资金来源。
+    # 赎回建议不代表到账。确认到账后，调用方才能将可投入金额计入 available_capital。
     needed = sum(max(add[c], 0.0) for c in codes)
     released = sum(max(-add[c], 0.0) for c in codes)
-    available_funding = available + released
+    if released > 1e-9:
+        notes.append(f"拟减仓{released:.2f}元未计入可用现金")
     scale = 1.0
     fully = True
-    if needed > available_funding + 1e-9:
-        scale = available_funding / needed if available_funding > 0 else 0.0
+    if needed > available + 1e-9:
+        scale = available / needed
         fully = False
         notes.append(
-            f"资金不足: 理想加仓{needed:.2f}元 > 可用资金及已释放资金"
-            f"{available_funding:.2f}元, 按{scale*100:.0f}%压缩"
+            f"理想加仓{needed:.2f}元超过可用现金{available:.2f}元，按{scale*100:.0f}%分配"
         )
-    elif released > 0:
-        notes.append(f"减仓可释放资金{released:.2f}元, 纳入轮换资金计算")
 
     # 最终金额
     per_fund: Dict[str, dict] = {}
-    scaled_adds: List[float] = []
+    budget_cents = cash_to_cents(available)
+    spent_cents = 0
     for c in codes:
-        add_scaled = add[c] * scale if add[c] > 0 else add[c]   # 只压缩正加仓
-        scaled_adds.append(add_scaled)
-        target_amt = current_mv[c] + add_scaled
+        if add[c] > 0:
+            # 仅消除浮点权重换算的数值噪声，每只向下取分且始终受总现金硬约束。
+            cents = min(cash_to_cents(round(add[c] * scale, 10)), budget_cents - spent_cents)
+            spent_cents += cents
+            add_scaled = cents / 100
+        else:
+            add_scaled = round(add[c], 2)
+        target_amt = 0.0 if safe_target_weight[c] == 0 else current_mv[c] + add_scaled
         per_fund[c] = {
             "current_mv": round(current_mv[c], 2),
             "ideal_amount": round(ideal[c], 2),
-            "target_amount": round(target_amt, 2),
+            "target_amount": round(max(0.0, target_amt), 2),
             "action_amount": round(add_scaled, 2),
             "allocated_add": round(add_scaled, 2) if add_scaled > 0 else 0.0,
-            "target_weight": round(safe_target_weight.get(c, 0.0), 4),
+            "target_weight": round(max(0.0, target_amt) / total_scale, 4) if total_scale else 0.0,
         }
-
-    # allocated_capital 表示外部新增资金，不把基金轮换中的卖出回款重复计入。
-    allocated = max(0.0, sum(scaled_adds))
 
     return {
         "total_scale": round(total_scale, 2),
-        "allocated_capital": round(allocated, 2),
+        "allocated_capital": spent_cents / 100,
         "per_fund": per_fund,
         "fully_allocated": fully,
         "notes": notes,
     }
+
+
+# 资金上限按人民币分向下截断，拒绝非有限值和布尔值。
+def cash_to_cents(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not math.isfinite(float(value)):
+        raise ValueError("可用资金异常")
+    return max(0, int((Decimal(str(value)) * 100).to_integral_value(rounding=ROUND_DOWN)))

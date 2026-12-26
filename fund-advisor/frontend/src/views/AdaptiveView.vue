@@ -2,7 +2,7 @@
   <div class="adaptive-view">
     <h2 class="page-title">自适应优化 · Walk-Forward 参数自学习</h2>
     <el-alert
-      title="半自动模式：系统跑出已验证的参数 + 样本外证据作为推荐；只有你点『采纳』才会写入实战报告。未确认或未通过稳健性校验的推荐，一律不影响实盘。"
+      title="这里只比较历史表现。通过校验后仍需你确认，采纳才会影响后续报告。旧版待选参数需要重新验证。"
       type="info"
       :closable="false"
       show-icon
@@ -13,45 +13,44 @@
     <el-card shadow="never" class="guide-card">
       <template #header>
         <div class="card-header">
-          <span>📖 怎么判断该不该采纳？(照着看)</span>
+          <span>如何读懂验证结果</span>
           <el-link type="primary" @click="guideOpen = !guideOpen">{{ guideOpen ? '收起 ▲' : '展开 ▼' }}</el-link>
         </div>
       </template>
       <div v-if="guideOpen" class="guide">
-        <p class="guide-head">从上到下看，<b>任何一格不合格就放弃</b>：</p>
+        <p class="guide-head">先用较早的数据选参数，再用未参与选择的数据比较表现。历史测试不能保证未来盈利。</p>
         <table class="guide-table">
           <thead>
-            <tr><th style="width:110px">看什么</th><th style="width:150px">算什么意思</th><th>怎么算合格 👌</th><th>怎么算放弃 👎</th></tr>
+            <tr><th>检查项</th><th>含义</th><th>通过条件</th><th>限制</th></tr>
           </thead>
           <tbody>
             <tr>
               <td><b>① 校验：通过/未通过</b></td>
-              <td>系统先自己筛过一遍，判断这参数是不是“假的高收益”</td>
-              <td class="ok">✓ 通过（绿标）</td>
-              <td class="no">✗ 未通过（黄标）→ 直接跳过，别采纳</td>
+              <td>按共同净值日期切分</td>
+              <td class="ok">训练至少 250 天，验证至少 100 天</td>
+              <td class="no">缺少有效对照时不可采纳</td>
             </tr>
             <tr>
               <td><b>② 超额 + 相对增益</b></td>
-              <td>用新参数比“什么都不改(用默认)”在盲测段多赚多少个百分点</td>
-              <td class="ok">增益明显为正，如 +0.30pp 以上</td>
-              <td class="no">增益 ≤ 0 → 改了白改甚至更差，否决</td>
+              <td>与持有不动、同类默认参数分别比较</td>
+              <td class="ok">同时跑赢两者</td>
+              <td class="no">跑赢对照仍可能亏损</td>
             </tr>
             <tr>
               <td><b>③ 回撤</b></td>
-              <td>历史上最惨时，这个参数让钱最多跌多少（风险地板）</td>
-              <td class="ok">低于上限：中波动 ≤15%、高波动 ≤20~25%</td>
-              <td class="no">超过上限 → 风险你扛不起，丢</td>
+              <td>验证期间从高点到低点的最大跌幅</td>
+              <td class="ok">低、中波动 ≤15%，高波动 ≤25%</td>
+              <td class="no">未来跌幅可能更大</td>
             </tr>
             <tr>
               <td><b>④ 夏普</b></td>
-              <td>这多赚的钱，是划算的赚，还是靠多担风险硬换</td>
-              <td class="ok">正数，如 0.30+ → 划算，采纳</td>
-              <td class="no">负的很明显（如 -0.5）→ 性价比差，别碰</td>
+              <td>衡量承担波动后获得的回报</td>
+              <td>辅助参考，须有有效数值</td>
+              <td>单独看夏普无法判断是否值得采纳</td>
             </tr>
           </tbody>
         </table>
-        <p class="guide-tip">💡 心法：<b>通过 + 增益正 + 回撤没超上限 + 夏普不是负的 → 才点采纳；缺任一就否决。</b><br/>
-        左下“**当前实战生效**”是你现在实际用的参数；采纳后从下次报告起生效，随时可一键回退保守默认。</p>
+        <p class="guide-tip">回测没有完整模拟你的实际费用、赎回到账时间和账户限购。是否采纳由你决定，采纳后从下次报告起生效。</p>
       </div>
     </el-card>
 
@@ -77,7 +76,7 @@
         </el-select>
         <el-select v-model="lookback" style="width: 200px" class="lookback-sel">
           <el-option :value="400" label="回看 400 交易日" />
-          <el-option :value="600" label="回看 600 交易日(推荐)" />
+          <el-option :value="600" label="回看 600 个净值日" />
           <el-option :value="850" label="回看 850 交易日" />
           <el-option :value="1200" label="回看 1200 交易日" />
         </el-select>
@@ -155,9 +154,10 @@
             vol={{ row.default_target_vol }} / fr={{ row.default_friction_band_pp }}
           </template>
         </el-table-column>
-        <el-table-column label="样本外证据">
+        <el-table-column label="样本外证据" min-width="220">
           <template #default="{ row }">
-            <div class="evid">
+            <div v-if="!row.passed" class="evid">{{ row.reasons?.join('；') || '有效证据不足' }}</div>
+            <div v-else class="evid">
               <span>超额 <b>{{ fmtSign(row.avg_test_excess_pct) }}%</b></span>
               <span>回撤 <b>{{ (row.best_max_drawdown * 100).toFixed(1) }}%</b></span>
               <span>夏普 <b>{{ (row.best_wfe || 0).toFixed(2) }}</b></span>
@@ -167,7 +167,7 @@
         </el-table-column>
         <el-table-column label="校验" width="90">
           <template #default="{ row }">
-            <el-tag v-if="row.passed" type="success" size="small">✓ 通过</el-tag>
+            <el-tag v-if="row.passed" type="success" size="small">{{ row.status === 'pending' ? '通过' : '当时通过' }}</el-tag>
             <el-tooltip v-else :content="(row.reasons || []).join('；')">
               <el-tag type="warning" size="small">未通过</el-tag>
             </el-tooltip>
@@ -184,12 +184,12 @@
               <el-button
                 type="success"
                 size="small"
-                :disabled="!row.passed"
+                :disabled="!row.passed || row.can_approve !== true"
                 @click="doApprove(row)"
               >采纳</el-button>
               <el-button type="warning" size="small" plain @click="doReject(row)">否决</el-button>
             </template>
-            <span v-else-if="row.status === 'approved'" class="op-muted">已生效</span>
+            <span v-else-if="row.status === 'approved'" class="op-muted">已采纳</span>
             <span v-else class="op-muted">已否决</span>
           </template>
         </el-table-column>
@@ -300,6 +300,7 @@ function pollTask(taskId) {
 }
 
 async function doApprove(row) {
+  if (!row.passed || row.can_approve !== true || row.status !== 'pending') return
   try {
     await ElMessageBox.confirm(
       `确认采纳参数 vol=${row.target_vol} / fr=${row.friction_band_pp} 应用于「${riskLabel(row.risk_class)}」类实战报告？`,
@@ -372,7 +373,12 @@ onMounted(() => {
 .lookback-sel { margin-left: 4px; }
 .task-progress-text { margin-top: 6px; color: #909399; font-size: 12px; }
 .card-header { display: flex; align-items: center; justify-content: space-between; }
-.evid { display: flex; gap: 12px; font-size: 12px; color: #606266; }
+.evid { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; color: #606266; }
+.guide { overflow-x: auto; }
+.guide-table { min-width: 560px; }
+.fetch-row > * { max-width: 100%; }
+.card-header { flex-wrap: wrap; gap: 8px; }
+.card-header :deep(.el-radio-button__inner) { padding: 6px 8px; }
 .evid b { color: #303133; }
 .evid-days { color: #b0b3b8; }
 .rec-dim { color: #909399; text-decoration: line-through; }

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from datetime import datetime
 from typing import Dict, List, Optional
@@ -43,9 +44,9 @@ from backend.engine_bridge import ensure_engine_path
 ensure_engine_path()
 
 from engine.strategy_config import (  # noqa: E402
-    FundStrategyConfig, class_default, classify_fund,
+    FundStrategyConfig, RiskClass, class_default, classify_fund,
 )
-from engine.adaptive_optimizer import optimize_fund_class  # noqa: E402
+from engine.adaptive_optimizer import optimize_fund_class, training_risk_class  # noqa: E402
 
 from backend.models.adaptive_proposal import AdaptiveProposal  # noqa: E402
 from backend.models.strategy_override import StrategyOverride  # noqa: E402
@@ -59,6 +60,31 @@ DEFAULT_LOOKBACK_DAYS = 600
 # 后台任务注册表(内存态; 重启即清, 可接受——任务结果会落库)
 _TASKS: Dict[str, dict] = {}
 _TASKS_LOCK = threading.Lock()
+
+# 复用现有备注字段保存可复核的对照收益，旧版通过标记不能代替样本外证据。
+_BASELINE_PREFIX = "WFA2 保守默认样本外超额(%)="
+
+
+# 列表和采纳入口共用同一判断，不修改历史推荐或已生效的覆盖配置。
+def _approval_block(row):
+    if row.passed != 1 or row.reasons:
+        return "未通过稳健性校验"
+    first_line = (row.notes or "").partition("\n")[0]
+    if not first_line.startswith(_BASELINE_PREFIX):
+        return "旧版推荐缺少可复核的对照结果，请重新优化"
+    try:
+        base = float(first_line[len(_BASELINE_PREFIX):])
+        values = (base, row.avg_test_excess_pct, row.best_max_drawdown, row.best_wfe,
+                  row.target_vol, row.friction_band_pp)
+        low, high = RiskClass.TARGET_VOL_RANGE[row.risk_class]
+        if (all(math.isfinite(v) for v in values) and low <= row.target_vol <= high
+                and 0 <= row.friction_band_pp <= 100 and row.train_days >= 250 and row.test_days >= 100
+                and 0 <= row.best_max_drawdown <= RiskClass.MAX_DRAWDOWN_CAP[row.risk_class]
+                and row.avg_test_excess_pct > max(0, base)):
+            return ""
+    except (ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return "样本外证据不足或不再符合风险条件，请重新优化"
 
 
 def _new_task_id() -> str:
@@ -117,7 +143,7 @@ class AdaptiveService:
             # 自动分类(按风险特征), 各类分别优化
             classes = {}
             for f in funds_data:
-                cls = classify_fund(f["nav_history"])
+                cls = training_risk_class(f)
                 classes.setdefault(cls, []).append(f)
 
             total = len(classes)
@@ -164,6 +190,9 @@ class AdaptiveService:
     # 持久化
     # ---------------------------------------------------------------
     def _persist_proposal(self, prop, risk_class):
+        notes = list(prop.notes)
+        if prop.default_test_excess_pct is not None:
+            notes.insert(0, f"{_BASELINE_PREFIX}{prop.default_test_excess_pct:.4f}")
         row = AdaptiveProposal(
             risk_class=risk_class,
             fund_codes=",".join(prop.fund_codes),
@@ -180,9 +209,13 @@ class AdaptiveService:
             data_end=prop.data_end,
             passed=1 if prop.passed else 0,
             reasons="\n".join(prop.reasons),
-            notes="\n".join(prop.notes),
+            notes="\n".join(notes),
             status="pending",
         )
+        # 落库精度若抹掉了优势，不得依赖原始浮点比较通过采纳。
+        if row.passed and (reason := _approval_block(row)):
+            row.passed = 0
+            row.reasons = reason
         self.db.add(row)
         self.db.commit()
         logger.info("adaptive proposal #%s(%s) 已落库, passed=%s",
@@ -198,16 +231,26 @@ class AdaptiveService:
         if status:
             stmt = stmt.where(AdaptiveProposal.status == status)
         rows = self.db.execute(stmt).scalars().all()
-        return [r.concise() for r in rows]
+        result = []
+        for row in rows:
+            item = row.concise()
+            block = _approval_block(row)
+            item["can_approve"] = row.status == "pending" and not block
+            if block and row.status == "pending" and item["passed"]:
+                item.update(passed=False, reasons=[block])
+            result.append(item)
+        return result
 
     def approve(self, proposal_id, note: str = "") -> dict:
         row = self.db.execute(
-            select(AdaptiveProposal).where(AdaptiveProposal.id == proposal_id)
+            select(AdaptiveProposal).where(AdaptiveProposal.id == proposal_id).with_for_update()
         ).scalar_one_or_none()
         if not row:
             raise ValueError(f"proposal #{proposal_id} 不存在")
-        if not row.passed:
-            raise ValueError("该推荐未通过稳健性校验, 不可采纳")
+        if row.status != "pending":
+            raise ValueError("只能采纳待确认的推荐")
+        if reason := _approval_block(row):
+            raise ValueError(reason)
         row.status = "approved"
         row.decided_at = datetime.utcnow()
         row.decided_note = note
@@ -232,10 +275,12 @@ class AdaptiveService:
 
     def reject(self, proposal_id, note: str = "") -> dict:
         row = self.db.execute(
-            select(AdaptiveProposal).where(AdaptiveProposal.id == proposal_id)
+            select(AdaptiveProposal).where(AdaptiveProposal.id == proposal_id).with_for_update()
         ).scalar_one_or_none()
         if not row:
             raise ValueError(f"proposal #{proposal_id} 不存在")
+        if row.status != "pending":
+            raise ValueError("只能否决待确认的推荐")
         row.status = "rejected"
         row.decided_at = datetime.utcnow()
         row.decided_note = note

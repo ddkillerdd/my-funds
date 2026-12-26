@@ -12,6 +12,7 @@
             <span v-if="activeReportTime" class="last-gen">
               当前报告: {{ activeReportTime }}
             </span>
+            <a v-if="activeReportId" class="review-link" href="#purchase-confirmation">查看渠道核验</a>
             <span class="capital-wrap">
               <span class="capital-label">可用增量资金(¥)</span>
               <el-input-number
@@ -90,7 +91,8 @@
         <!-- Report Content -->
         <template v-if="report">
           <el-alert type="warning" :closable="false" title="分析方向、目标仓位和候选资金分配不等于下单指令。买入须核验当天渠道、费用及剩余预算；旧报告不可直接执行。" />
-          <PurchaseConfirmation v-if="activeReportId" :key="activeReportId" :report-id="activeReportId" :actions="report.actions || []" />
+          <PurchaseConfirmation v-if="activeReportId" :key="activeReportId" :report-id="activeReportId" :review="purchaseReview" />
+          <el-alert v-else type="info" :closable="false" title="未取得本报告编号，暂不操作。请从历史报告中选择一份进行渠道核验。" />
           <!-- Market Analysis -->
           <el-card shadow="hover" class="section-card">
             <template #header>
@@ -254,13 +256,19 @@
                       <el-tag v-if="a.target_weight_pct != null" type="info" size="small">目标 {{ a.target_weight_pct }}%</el-tag>
                     </div>
                     <p class="action-reason">{{ cleanEvidence(a.reason) }}</p>
-                    <!-- RFC-014: 绝对操作金额 -->
-                    <p v-if="a.action_amount != null && a.action_amount !== 0 && (!isBuyCandidate(a) || isCurrentPurchaseCheck(a.purchase_check, purchaseClock))" class="action-amount" :class="a.action_amount > 0 ? 'amt-in' : 'amt-out'">
-                      {{ a.action_amount > 0 ? '含费付款预览：' : '赎回前估算金额：' }} {{ fmtMoney(Math.abs(a.action_amount)) }}
+                    <!-- 正向金额仅由当次只读复核展示，历史报告不能成为付款依据。 -->
+                    <p v-if="a.action_amount < 0 && !isBuyCandidate(a)" class="action-amount amt-out">
+                      赎回前估算金额 {{ fmtMoney(Math.abs(a.action_amount)) }}
                       <template v-if="a.current_amount != null">（现持 {{ fmtMoney(a.current_amount) }} → 目标 {{ fmtMoney(a.target_amount) }}）</template>
                     </p>
-                    <p v-else-if="a.action_amount === 0" class="action-amount amt-zero">无需资金变动</p>
-                    <PurchaseCheck v-if="isBuyCandidate(a)" :check="a.purchase_check" :now="purchaseClock" />
+                    <p v-else-if="a.action_amount === 0 && !isBuyCandidate(a)" class="action-amount amt-zero">无需资金变动</p>
+                    <p v-if="activeReportId && purchaseReview.fund?.fund_code === a.fund_code" class="policy-reason">
+                      {{ isCurrentPurchaseCheck(a.purchase_check, purchaseClock) ? '报告渠道快照仅供参考。' : '报告尚无有效的渠道核验。' }}
+                      <a href="#purchase-confirmation">查看本次渠道核验与付款预览</a>
+                    </p>
+                    <template v-else>
+                      <PurchaseCheck v-if="isBuyCandidate(a)" :check="a.purchase_check?.status === 'blocked' ? a.purchase_check : null" :now="purchaseClock" />
+                    </template>
                     <p v-if="a.action_amount < 0" class="policy-reason">赎回费尚未核验，到账金额与持有天数、确认净值有关；本页不自动卖出。</p>
                     <p v-if="a.policy_reasons?.length" class="policy-reason">
                       门禁：{{ a.policy_reasons.map(policyReasonLabel).join('；') }}
@@ -472,7 +480,7 @@ import { ElMessage } from 'element-plus'
 import PurchaseCheck from '../components/PurchaseCheck.vue'
 import PublicPurchaseOptions from '../components/PublicPurchaseOptions.vue'
 import PurchaseConfirmation from '../components/PurchaseConfirmation.vue'
-import { isBuyCandidate, isCurrentPurchaseCheck, queryPublicPurchaseOptions } from '../utils/purchaseChannel.js'
+import { isBuyCandidate, isCurrentPurchaseCheck, policyReasonLabel, purchaseReviewState, queryPublicPurchaseOptions } from '../utils/purchaseChannel.js'
 
 const loading = ref(false)
 // 页面停留时也让渠道快照自动失效，不将历史的通过状态一直显示为当前可买。
@@ -483,6 +491,8 @@ const error = ref('')
 const apiConfigured = ref(false)
 const activeReportId = ref(null)
 const activeReportTime = ref('')
+const purchaseReview = computed(() => purchaseReviewState(report.value, activeReportTime.value, purchaseClock.value))
+let reportRequest = 0
 const publicOptions = ref([])
 const publicOptionsLoading = ref(false)
 const publicOptionsError = ref('')
@@ -561,26 +571,6 @@ function validationPassed(verdict) {
     && !JSON.stringify(verdict.v3_warnings || []).includes('交叉验证LLM调用失败')
 }
 
-// 对照后端拦截码解释金额为何归零。
-function policyReasonLabel(reason) {
-  const labels = {
-    analysis_degraded: '分析链路已降级，本次金额归零',
-    cross_validation_failed: '交叉验证未通过或调用失败，暂不操作',
-    report_data_quality_not_ready: '数据质量不足，本次金额归零',
-    single_fund_daily_limit: '每天只允许一只基金买入',
-    daily_buy_limit_reached: '今日20元额度已用完',
-    monthly_buy_limit_reached: '本月200元额度已用完',
-    consecutive_trading_day_cooldown: '与上一交易日连续，未满足严格例外',
-    budget_cap_applied: '已按剩余额度自动缩小金额',
-    policy_unavailable: '执行门禁异常，已安全归零',
-    purchase_channel_unverified: '渠道、费率或账户额度未核验，保留现金',
-    quote_date_mismatch: '渠道核验日期与建议日期不一致',
-    budget_or_channel_cap_applied: '已按跨平台剩余预算和渠道额度缩小付款',
-    buy_direction_invalid: '动作方向与正向金额不一致，已归零',
-  }
-  return labels[reason] || reason
-}
-
 function fmtMoney(v) {
   if (v == null || isNaN(v)) return '-'
   return Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' 元'
@@ -608,25 +598,28 @@ function formatTime(iso) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+// 生成报告后按已保存的编号重新读取，以入库时间判断手动核验有效期。
 async function runAnalysis() {
+  const request = ++reportRequest
   loading.value = true
   error.value = ''
+  activeReportId.value = null
+  activeReportTime.value = ''
+  report.value = null
   try {
     const resp = await fetch('/api/advisor/analyze', { method: 'POST' })
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
     const data = await resp.json()
-    report.value = data
-    activeReportTime.value = data.generated_at
-    activeReportId.value = data.report_id ?? null
+    if (request !== reportRequest) return
+    if (!Number.isSafeInteger(data.report_id) || data.report_id <= 0) throw new Error('未取得已保存的报告编号')
     ElMessage.success('分析完成，报告已保存')
-    // Refresh history + backtest stats
-    await loadHistory()
-    await loadBacktestStats()
+    await Promise.all([loadReportById(data.report_id), loadHistory(), loadBacktestStats()])
   } catch (e) {
+    if (request !== reportRequest) return
     error.value = '分析请求失败: ' + e.message
     ElMessage.error('分析失败')
   } finally {
-    loading.value = false
+    if (request === reportRequest) loading.value = false
   }
 }
 
@@ -640,30 +633,39 @@ async function loadBacktestStats() {
   }
 }
 
-async function loadReportById(id) {
+// 首屏和历史选择使用同一读取流程，拒绝编号错配和迟到的旧报告。
+async function loadReportById(id = null) {
+  const request = ++reportRequest
   loading.value = true
   error.value = ''
-  activeReportId.value = id
+  activeReportId.value = null
+  activeReportTime.value = ''
+  report.value = null
+  execSelections.value = {}
+  execAmounts.value = {}
   try {
-    const resp = await fetch(`/api/advisor/report/${id}`)
+    const resp = await fetch(id === null ? '/api/advisor/report' : '/api/advisor/report/' + id)
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
     const data = await resp.json()
-    if (data.found) {
+    if (request !== reportRequest) return
+    if (data.found && data.report) {
+      const reportId = data.report_id ?? id
+      if (id !== null && reportId !== id) throw new Error('报告编号不一致，请重新选择')
+      activeReportId.value = Number.isSafeInteger(reportId) && reportId > 0 ? reportId : null
+      purchaseClock.value = Date.now()
       report.value = data.report
       activeReportTime.value = data.generated_at
-      // RFC-020 块C: 加载该报告下已有的建议执行反馈
-      execSelections.value = {}
-      execAmounts.value = {}
       loadExecutions()
-    } else {
+    } else if (id !== null || data.message !== '暂无已保存的分析报告') {
       error.value = data.message || '报告加载失败'
       report.value = null
     }
   } catch (e) {
+    if (request !== reportRequest) return
     error.value = '加载报告失败: ' + e.message
     report.value = null
   } finally {
-    loading.value = false
+    if (request === reportRequest) loading.value = false
   }
 }
 
@@ -777,6 +779,7 @@ async function loadExecutions() {
     const resp = await fetch(`/api/trade-execution/report/${reportId}`)
     if (!resp.ok) return
     const data = await resp.json()
+    if (reportId !== activeReportId.value) return
     const sel = {}
     const amounts = {}
     for (const r of data.records || []) {
@@ -789,7 +792,7 @@ async function loadExecutions() {
 }
 
 onMounted(async () => {
-  purchaseClockTimer = setInterval(() => { purchaseClock.value = Date.now() }, 15000)
+  purchaseClockTimer = setInterval(() => { purchaseClock.value = Date.now() }, 1000)
   // RFC-020: 加载总资金配置
   await loadTotalCapital()
 
@@ -799,18 +802,8 @@ onMounted(async () => {
   // Load history list
   await loadHistory()
 
-  // Try to load the latest report
-  try {
-    const resp = await fetch('/api/advisor/report')
-    if (!resp.ok) return
-    const data = await resp.json()
-    if (data.found && data.report) {
-      report.value = data.report
-      activeReportTime.value = data.generated_at
-    }
-  } catch {
-    // silent
-  }
+  // 用户已手动选择时，不再用默认报告覆盖选择。
+  if (!reportRequest) await loadReportById()
 
   // Check AI config status
   try {
@@ -823,7 +816,7 @@ onMounted(async () => {
 })
 
 // 离开页面时清理本地时钟，不新增请求、报告或后台任务。
-onBeforeUnmount(() => { clearInterval(purchaseClockTimer) })
+onBeforeUnmount(() => { reportRequest += 1; clearInterval(purchaseClockTimer) })
 </script>
 
 <style scoped>
@@ -852,6 +845,13 @@ onBeforeUnmount(() => { clearInterval(purchaseClockTimer) })
 .last-gen {
   color: #409eff;
   font-size: 12px;
+}
+
+.review-link,
+.policy-reason a {
+  color: #245891;
+  font-size: 13px;
+  text-underline-offset: 3px;
 }
 
 .capital-wrap {

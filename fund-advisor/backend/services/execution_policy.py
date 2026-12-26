@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from math import isfinite
 from typing import Iterable, Optional
 
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.models.trade_execution import TradeExecution
 from backend.services.purchase_channel_service import SHANGHAI, floor_money, load_channel_quotes, plan_purchase
+from backend.services.trading_calendar import is_trading_day, previous_trading_day
 
 
 DAILY_BUY_LIMIT_RMB = 20.0
@@ -34,14 +36,6 @@ def _field(item, name: str, default=None):
     if isinstance(item, dict):
         return item.get(name, default)
     return getattr(item, name, default)
-
-
-def _previous_weekday(day: date) -> date:
-    """返回上一个周一至周五日期；节假日仍由外部交易日门禁负责。"""
-    previous = day - timedelta(days=1)
-    while previous.weekday() >= 5:
-        previous -= timedelta(days=1)
-    return previous
 
 
 def _fund_quality_map(report: dict) -> dict[str, dict]:
@@ -134,6 +128,22 @@ def _history_budget(executions: Iterable, today: date) -> dict:
     }
 
 
+# 生成与确认时取较小资金上限，扣除今日已付款，绝不把拟卖出款算作现金。
+def _remaining_cash(report, daily_spent, daily_remaining, current_capital):
+    if "incremental_allocation" not in report:
+        return daily_remaining
+    allocation = report.get("incremental_allocation")
+    if not isinstance(allocation, dict):
+        return 0.0
+    try:
+        limit = floor_money(allocation.get("available_capital"))
+        if current_capital is not None:
+            limit = min(limit, floor_money(current_capital))
+        return max(0.0, float(limit - floor_money(daily_spent)))
+    except ValueError:
+        return 0.0
+
+
 def apply_execution_policy(
     report: dict,
     executions: Iterable = (),
@@ -143,6 +153,7 @@ def apply_execution_policy(
     decision_time: str = DECISION_TIME,
     channel_quotes=None,
     now: Optional[datetime] = None,
+    current_capital=None,
 ) -> dict:
     """限制报告金额：日20、月200、单日一只及相邻交易日冷却。"""
     clock = now or datetime.now(SHANGHAI)
@@ -152,12 +163,19 @@ def apply_execution_policy(
     quality_map = _fund_quality_map(result)
     data_ready, global_reasons = _global_data_ready(result)
     budget = _history_budget(executions, target_day)
-    daily_limit = max(0.0, _to_finite_float(daily_limit, DAILY_BUY_LIMIT_RMB))
-    monthly_limit = max(0.0, _to_finite_float(monthly_limit, MONTHLY_BUY_LIMIT_RMB))
-    daily_remaining = max(0.0, daily_limit - budget["daily_spent"])
-    monthly_remaining = max(0.0, monthly_limit - budget["monthly_spent"])
+    # 自定义配置仅可收紧已约定的日、月上限。
+    daily_limit = min(DAILY_BUY_LIMIT_RMB, max(0.0, _to_finite_float(daily_limit)))
+    monthly_limit = min(MONTHLY_BUY_LIMIT_RMB, max(0.0, _to_finite_float(monthly_limit)))
+    daily_remaining = max(0.0, float(floor_money(daily_limit) - floor_money(budget["daily_spent"])))
+    monthly_remaining = max(0.0, float(floor_money(monthly_limit) - floor_money(budget["monthly_spent"])))
+    cash_remaining = _remaining_cash(result, budget["daily_spent"], daily_remaining, current_capital)
     last_buy_date = budget["last_buy_date"]
-    cooldown_active = last_buy_date == _previous_weekday(target_day)
+    trading_today = is_trading_day(target_day)
+    previous_day = previous_trading_day(target_day)
+    # 只看今天以前的买入。休市期间若也有正向反馈，不能覆盖节前记录并提前解锁。
+    cooldown_active = last_buy_date is not None and (
+        previous_day is None or last_buy_date >= previous_day
+    )
 
     positive_actions = []
     for action in actions:
@@ -172,7 +190,9 @@ def apply_execution_policy(
             action["policy_status"] = "blocked"
             action["policy_reasons"] = list(global_reasons)
             continue
-        if raw_amount > 0 and str(action.get("action") or "") in _BUY_ACTIONS:
+        if raw_amount > 0 and (action.get("friction_held") or "hard_drawdown_stop" in (action.get("risk_hits") or [])):
+            action.update(action_amount=0.0, policy_status="blocked", policy_reasons=["hard_risk_limit"])
+        elif raw_amount > 0 and str(action.get("action") or "") in _BUY_ACTIONS:
             positive_actions.append(action)
         elif raw_amount > 0:
             action["action_amount"] = 0.0
@@ -196,7 +216,10 @@ def apply_execution_policy(
             action["policy_status"] = "blocked"
             action["policy_reasons"] = ["single_fund_daily_limit"]
             continue
-        exception = _strict_cooldown_exception(result, action, quality_map)
+        exception = (
+            cooldown_active and trading_today is True and previous_day is not None
+            and _strict_cooldown_exception(result, action, quality_map)
+        )
         action["cooldown_exception"] = exception
         reasons = []
         # 仅同一只基金可继续使用剩余额度；出现多只记录时不再追加，也不改投备选。
@@ -207,7 +230,13 @@ def apply_execution_policy(
             reasons.append("daily_buy_limit_reached")
         if monthly_remaining <= 0:
             reasons.append("monthly_buy_limit_reached")
-        if cooldown_active and not exception:
+        if cash_remaining <= 0 and daily_remaining > 0 and monthly_remaining > 0:
+            reasons.append("cash_unavailable")
+        if trading_today is False:
+            reasons.append("non_trading_day")
+        elif trading_today is None or previous_day is None:
+            reasons.append("trading_calendar_unavailable")
+        elif cooldown_active and not exception:
             reasons.append("consecutive_trading_day_cooldown")
         if reasons:
             action["action_amount"] = 0.0
@@ -215,7 +244,7 @@ def apply_execution_policy(
             action["policy_reasons"] = reasons
             continue
         raw_amount = _to_finite_float(action.get("raw_action_amount"), 0.0)
-        allowed = float(floor_money(min(raw_amount, daily_remaining, monthly_remaining)))
+        allowed = float(floor_money(min(raw_amount, daily_remaining, monthly_remaining, cash_remaining)))
         check = plan_purchase(str(action.get("fund_code") or ""), allowed, channel_quotes, clock)
         if clock.astimezone(SHANGHAI).date() != target_day:
             check.update(status="blocked", gross_payment_rmb=0.0, reasons=["quote_date_mismatch"])
@@ -238,14 +267,16 @@ def apply_execution_policy(
         "monthly_buy_spent_rmb": budget["monthly_spent"],
         "daily_buy_remaining_rmb": round(daily_remaining, 2),
         "monthly_buy_remaining_rmb": round(monthly_remaining, 2),
+        "cash_remaining_rmb": min(cash_remaining, daily_remaining, monthly_remaining),
         "single_fund_per_day": True,
         "cooldown_active": cooldown_active,
+        "previous_trading_day": previous_day.isoformat() if previous_day else None,
         "last_buy_date": last_buy_date.isoformat() if last_buy_date else None,
         "strict_exception_rule": "实时超跌+长期年化收益为正+逐基金及整报告数据完整",
         "data_quality_ready": data_ready,
         "global_gate_reasons": global_reasons,
         "actual_amount_source": "trade_execution.actual_amount",
-        "holiday_guard_owner": "OpenClaw交易日门禁",
+        "holiday_guard_owner": "OpenClaw调度及后端交易日复核",
         "budget_amount_basis": "跨所有平台合计实际支付总额，包含申购费；卖出不补回买入额度",
         "purchase_channel_gate": True,
         "channel_quote_max_age_minutes": 30,
@@ -267,19 +298,30 @@ def apply_execution_policy_from_db(
     """读取实际操作后应用门禁；当次手动证据仅在内存覆盖渠道输入，不保存。"""
     clock = now or datetime.now(SHANGHAI)
     target_day = today or clock.astimezone(SHANGHAI).date()
-    # 月初也要读取上月最后一个工作日，避免连续操作冷却因换月被绕过。
-    history_start = min(target_day.replace(day=1), _previous_weekday(target_day)).isoformat()
+    # 本月用于算额度，另取月初前最近一次正向付款日，跨长假、跨年也不截断冷却记录。
+    month_start = target_day.replace(day=1).isoformat()
+    prior_buy_date = (
+        select(func.max(TradeExecution.report_date))
+        .where(TradeExecution.report_date < month_start, TradeExecution.actual_amount > 0)
+        .scalar_subquery()
+    )
     rows = (
         db.query(TradeExecution)
         .filter(
-            TradeExecution.report_date >= history_start,
+            TradeExecution.actual_amount > 0,
+            or_(TradeExecution.report_date >= month_start, TradeExecution.report_date == prior_buy_date),
             TradeExecution.report_date <= target_day.isoformat(),
         )
         .all()
     )
+    current_capital = None
+    if "incremental_allocation" in report:
+        from backend.services.config_service import get_available_capital
+        current_capital = get_available_capital(db) or 0.0
     return apply_execution_policy(
         report,
         rows,
+        current_capital=current_capital,
         today=target_day,
         daily_limit=daily_limit,
         monthly_limit=monthly_limit,

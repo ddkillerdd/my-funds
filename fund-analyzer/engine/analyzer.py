@@ -71,12 +71,15 @@ from .llm_client import (
     fallback_debate,
 )
 
+from .allocation import allocate_incremental_capital, cash_to_cents, fit_target_weights_to_budget
+
 # RFC-013: 动作确定性收敛（量化硬决策 + LLM 只解读）
 from .decision import (
     score_views_quant,
     deterministic_action,
     merge_with_llm_explanation,
     build_position_action,
+    hard_drawdown_stop,
     detect_regime as _detect_regime,
 )
 
@@ -266,6 +269,12 @@ class Analyzer:
         ]
 
         degraded_steps_all: List[str] = []
+        # 预估与组合层统一按分取整。输入异常时先不增加资金，组合分配复核时按失败处理。
+        raw_cash = portfolio.available_capital if portfolio.available_capital is not None else portfolio.total_capital
+        try:
+            extra_cash = cash_to_cents(raw_cash) / 100
+        except (ValueError, TypeError, ArithmeticError):
+            extra_cash = 0.0
 
         # ==========================================================
         # Step 1-2: Per-fund analysis (4 viewpoints + debate)
@@ -400,8 +409,7 @@ class Analyzer:
                 # current_mv 传该基金真实现有市值。组合级增量分配在分析完所有
                 # 基金后统一精修 target_amount/action_amount (见 Step 2 末尾)。
                 _current_total = float(ground.get("total_market_value", 0) or 0)
-                _avail = portfolio.available_capital if portfolio.available_capital is not None else portfolio.total_capital
-                _amount_scale = _current_total + (float(_avail) if _avail else 0.0)
+                _amount_scale = _current_total + extra_cash
                 fd.debate_summary = self._debate_synthesis(
                     qi,
                     fd.trend_view,
@@ -437,7 +445,9 @@ class Analyzer:
         try:
             self._apply_incremental_allocation(report, per_fund_qi, portfolio)
         except Exception as _aerr:  # noqa: BLE001
-            logger.warning("incremental allocation failed, keep per-fund amounts: %s", _aerr)
+            logger.warning("组合分配无法核验，操作金额归零 (%s)", type(_aerr).__name__)
+            degraded_steps_all.append("allocation_failed")
+            self._block_failed_allocation(report)
 
         # ==========================================================
         # Step 3: Portfolio synthesis
@@ -831,6 +841,20 @@ class Analyzer:
                 conflict_models=[],
             )
 
+    # 分配出错后不保留未经现金校验的单只建议。
+    @staticmethod
+    def _block_failed_allocation(report):
+        for fd in report.per_fund_diagnosis:
+            act = fd.debate_summary.action if fd.debate_summary else None
+            if isinstance(act, dict):
+                act.update(action="hold", type="hold", action_label="持有", action_amount=0.0,
+                           target_amount=act.get("current_amount"), allocated_capital=0.0,
+                           target_weight=act.get("current_weight"), target_weight_pct=None,
+                           change_weight_pp=0.0, reason="组合资金分配无法核验，暂停操作")
+        report._alloc_meta = {"available_capital": 0.0, "allocated_capital": 0.0,
+                              "fully_allocated": False, "notes": ["组合资金分配无法核验"]}
+
+    # 以真实持仓和当前可用现金重算组合建议。
     def _apply_incremental_allocation(
         self,
         report: "AnalysisReport",
@@ -845,15 +869,10 @@ class Analyzer:
             - action_amount  = target_amount - current_amount (>0 加 / <0 减)
             增量不足时按风险调整后的 ideal_amount 比例压缩, 避免超额分配。
         """
-        from engine.allocation import (
-            allocate_incremental_capital,
-            fit_target_weights_to_budget,
-        )
-
         avail = portfolio.available_capital
         if avail is None:
             avail = portfolio.total_capital
-        available_capital = float(avail) if avail and avail > 0 else 0.0
+        available_capital = cash_to_cents(avail) / 100
 
         # 汇总各基金 current_mv 与 target_weight (来自 quant_action)
         current_mv: Dict[str, float] = {}
@@ -863,22 +882,34 @@ class Analyzer:
             qi_by_code[qi.fund_code] = qi
             current_mv[qi.fund_code] = float(getattr(qi, "current_mv", 0) or 0)
 
-        # 从每个诊断的 action dict 取 target_weight (量化动作已确定)
-        for fd in report.per_fund_diagnosis:
-            act = fd.debate_summary.action if fd.debate_summary else None
-            if not act:
-                continue
-            tw = act.get("target_weight")
-            if tw is not None:
-                target_weight[fd.fund_code] = float(tw)
-            # 缺失 target_weight 不写入 0，由分配器按 current_weight 维持现有金额。
-
-        # 没有明确目标的基金维持现有绝对金额；只有显式 target_weight=0 才表示清仓。
+        # 新增资金稀释当前权重，持有和减仓不允许因此反向买入。
         allocation_scale = sum(current_mv.values()) + available_capital
         current_weight = {
             code: (value / allocation_scale if allocation_scale > 0 else 0.0)
             for code, value in current_mv.items()
         }
+        for fd in report.per_fund_diagnosis:
+            act = fd.debate_summary.action if fd.debate_summary else None
+            if not act:
+                continue
+            code = fd.fund_code
+            direction = act.get("action") or act.get("type")
+            hits = act.get("risk_hits") or []
+            if hard_drawdown_stop(qi_by_code[code]) or "hard_drawdown_stop" in hits:
+                target_weight[code] = 0.0
+                act.update(action="sell", friction_held=False,
+                           risk_hits=list(dict.fromkeys([*hits, "hard_drawdown_stop"])))
+            elif act.get("friction_held") or direction not in {"buy", "increase", "add", "reduce", "decrease", "sell"}:
+                continue
+            elif act.get("target_weight") is not None:
+                if isinstance(act["target_weight"], bool):
+                    raise ValueError("目标权重不能为布尔值")
+                tw = float(act["target_weight"])
+                if not math.isfinite(tw) or not 0 <= tw <= 1:
+                    raise ValueError("目标权重异常")
+                if direction in {"reduce", "decrease", "sell"}:
+                    tw = min(tw, current_weight[code])
+                target_weight[code] = tw
         target_weight = fit_target_weights_to_budget(
             current_weight=current_weight,
             target_weight=target_weight,
@@ -904,15 +935,20 @@ class Analyzer:
             act["target_amount"] = pf["target_amount"]
             act["action_amount"] = pf["action_amount"]
             act["current_amount"] = pf["current_mv"]
+            act["current_weight"] = round(current_weight[fd.fund_code], 4)
             act["total_scale"] = alloc["total_scale"]
             act["target_weight"] = pf["target_weight"]
             act["target_weight_pct"] = round(pf["target_weight"] * 100, 1)
             act["allocated_capital"] = alloc["allocated_capital"]
-            # 操作金额语义: >0 加仓 / <0 减仓
-            if pf["action_amount"] and pf["action_amount"] > 0 and act.get("action") in ("hold", "reduce"):
-                act["action"] = "increase"
-            elif pf["action_amount"] and pf["action_amount"] < 0 and act.get("action") in ("hold", "increase"):
-                act["action"] = "reduce"
+            act["change_weight_pp"] = round((pf["target_weight"] - act["current_weight"]) * 100, 2)
+            if pf["action_amount"] > 0:
+                act["action"] = "buy" if act.get("action") == "buy" else "increase"
+            elif pf["action_amount"] < 0:
+                act["action"] = "sell" if pf["target_amount"] == 0 else "reduce"
+            else:
+                act["action"] = "hold"
+                act["change_weight_pp"] = 0.0
+            act["type"] = act["action"]
             act["action_label"] = {
                 "buy": "买入", "increase": "加仓", "hold": "持有",
                 "reduce": "减仓", "sell": "卖出",

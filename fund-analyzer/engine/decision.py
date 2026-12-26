@@ -447,6 +447,12 @@ def compute_direction(qi, regime: str) -> float:
     return max(-1.0, min(1.0, score))
 
 
+# 单基金决策和组合分配共用同一条硬回撤规则。
+def hard_drawdown_stop(qi) -> bool:
+    risk = getattr(qi, "risk", None)
+    return abs(_f(qi, getattr(risk, "current_drawdown_pct", None))) > DD_HARD_STOP
+
+
 def _action_from_weights(target: float, current: float) -> str:
     """由 target vs current 派生动作（目标是唯一因, 动作是果）。"""
     if target <= 1e-6:
@@ -511,7 +517,8 @@ def build_position_action(qi, regime: str, current_weight: float,
 
     # R6 换手触发带: |target-current| < band → 保持不动
     friction_held = False
-    if abs((limited - current_weight) * 100) < friction_band_pp:
+    r1_hit = hard_drawdown_stop(qi)
+    if not r1_hit and abs((limited - current_weight) * 100) < friction_band_pp:
         limited = current_weight
         friction_held = True
 
@@ -524,8 +531,6 @@ def build_position_action(qi, regime: str, current_weight: float,
 
     # 依据文字
     reasons = []
-    risk_memo = {}
-    r1_hit = limited == 0.0
     cur_dd = abs(_f(qi, qi.risk.current_drawdown_pct if qi.risk else None))
     if r1_hit:
         reasons.append(f"回撤{cur_dd:.0f}%超阈值清仓")
@@ -546,6 +551,17 @@ def build_position_action(qi, regime: str, current_weight: float,
         if total_mv > 0:
             target_amount = total_mv * target
             change_amount = target_amount - current_amount
+    # 持有冻结的是现有金额，新增现金改变组合基数时也不能变成加仓。
+    if change_amount is not None and (
+        (action in {"reduce", "sell"} and change_amount > 0)
+        or (action in {"buy", "increase"} and change_amount < 0)
+    ):
+        reasons.append("新增资金改变权重，保持现有金额")
+        action = "hold"
+    if action == "hold" and current_amount is not None:
+        target_amount = current_amount
+        change_amount = 0.0
+        current_weight = target = current_amount / total_mv if total_mv > 0 else current_weight
 
     return {
         "fund_code": qi.fund_code,
@@ -568,7 +584,7 @@ def build_position_action(qi, regime: str, current_weight: float,
         "sharpe": round(_f(qi, qi.efficiency.sharpe_ratio if qi.efficiency else None), 2),
         "decision_source": "quant_primary",
         "reason": "".join(reasons) if reasons else "信号中性, 维持当前仓位",
-        "risk_hits": [],
+        "risk_hits": ["hard_drawdown_stop"] if r1_hit else [],
         "friction_held": friction_held,
     }
 
@@ -580,7 +596,7 @@ def _apply_risk_layers_for_direction(qi, regime, target, current_weight, directi
     vol = _f(qi, qi.risk.annual_volatility_pct if qi.risk else None)
 
     # R1
-    if cur_dd > DD_HARD_STOP:
+    if hard_drawdown_stop(qi):
         return 0.0
     # R2
     if DD_REDUCE_LO < cur_dd <= DD_HARD_STOP and current_weight > target * 1.5:

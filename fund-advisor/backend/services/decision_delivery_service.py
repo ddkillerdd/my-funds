@@ -27,9 +27,13 @@ REASON_LABELS = {
     "daily_buy_limit_reached": "今日20元付款额度已用完",
     "monthly_buy_limit_reached": "本月200元付款额度已用完",
     "consecutive_trading_day_cooldown": "连续操作冷却尚未解除",
+    "non_trading_day": "今日休市，暂停买入",
+    "trading_calendar_unavailable": "交易日历不完整，暂停买入",
+    "hard_risk_limit": "风控要求暂不加仓，渠道确认不能解除",
+    "cash_unavailable": "可用现金不足或无法核验，未到账赎回款不计入",
     "single_fund_daily_limit": "单日仅允许一只基金买入",
     "analysis_degraded": "原分析已降级，渠道确认不能解除",
-    "purchase_channel_unverified": "账户可买性、费率或容量仍未通过核验",
+    "purchase_channel_unverified": "账户可买性、费率或容量仍未通过核验，可在报告有效期内前往 AI 顾问页手动核对下单页",
 }
 
 
@@ -49,7 +53,7 @@ def _global_reasons(analysis, created_at, clock, budget_rechecked):
     try:
         created = _created_in_shanghai(created_at)
         age = clock - created
-        if created.date() != clock.date() or not timedelta(0) <= age <= timedelta(minutes=30):
+        if created.date() != clock.date() or not timedelta(0) <= age < timedelta(minutes=30):
             reasons.append("stale_report")
     except (AttributeError, TypeError, ValueError, OverflowError):
         reasons.append("stale_report")
@@ -97,6 +101,8 @@ def _delivery_action(action, global_reasons, clock, payment_cap, multiple_buys):
     if raw < 0:
         item["reasons"].append("redemption_fee_unverified")
     elif raw > 0:
+        if action.get("friction_held") or "hard_drawdown_stop" in (action.get("risk_hits") or []):
+            item["reasons"].append("hard_risk_limit")
         if action.get("action") not in {"buy", "add", "increase"}:
             item["reasons"].append("invalid_action")
         if action.get("policy_status") not in {"allowed", "capped"}:
@@ -159,7 +165,7 @@ def _render_html(report_id, clock, actions, global_reasons=()):
         '<h1 style="text-align:center;color:#409eff;font-size:23px">持仓决策安全摘要</h1>'
         f"<p>日期：{clock.date().isoformat()} · 报告编号：{int(report_id)}</p><h2>{conclusion}</h2>"
         f"<p>{esc(summary)}</p>"
-        '<p>日付款最多20元、月付款最多200元，所有平台合计且包含申购费。节假日仍须由原交易日门禁判断。</p>'
+        '<p>日付款最多20元、月付款最多200元，所有平台合计且包含申购费。拟赎回金额不计入可用现金。</p>'
         + "".join(cards)
         + "<h2>扩展观察（仅研究，不计入持仓和付款）</h2>"
         + (f'<ul style="padding-left:20px;overflow-wrap:anywhere">{observations}</ul>' if observations else "<p>暂无其他观察对象。</p>")
@@ -187,6 +193,8 @@ def build_delivery_preview(analysis, report_id, created_at, *, now=None, budget_
     policy = analysis.get("execution_policy") or {}
     try:
         cap = min(decimal_value(20), decimal_value(policy.get("daily_buy_remaining_rmb")), decimal_value(policy.get("monthly_buy_remaining_rmb")))
+        if "cash_remaining_rmb" in policy:
+            cap = min(cap, decimal_value(policy["cash_remaining_rmb"]))
     except ValueError:
         cap = decimal_value(0)
         reasons.append("budget_not_rechecked")
@@ -199,7 +207,7 @@ def build_delivery_preview(analysis, report_id, created_at, *, now=None, budget_
         "nonzero_action_count": sum(item["payment_rmb"] > 0 for item in final),
         "readonly": True, "email_sent": False, "report_generated": False,
         "holdings_updated": False, "auto_order": False,
-        "requires_manual_order": True, "trading_calendar_owner": "原OpenClaw交易日门禁",
+        "requires_manual_order": True, "trading_calendar_owner": "OpenClaw调度及后端交易日复核",
     }
 
 

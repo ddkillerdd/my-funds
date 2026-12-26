@@ -397,6 +397,8 @@ class AdvisorService:
                 "target_amount": a_dict.get("target_amount"),
                 "current_amount": a_dict.get("current_amount"),
                 "action_amount": a_dict.get("action_amount"),
+                "risk_hits": a_dict.get("risk_hits") or [],
+                "friction_held": a_dict.get("friction_held", False),
                 "regime": a_dict.get("regime"),
                 "decision_source": a_dict.get("decision_source", "quant_primary"),
                 "note": a_dict.get("note"),

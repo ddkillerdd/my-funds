@@ -97,7 +97,7 @@ def test_allocation_zero_target_does_not_reinvest():
     assert any("现金" in note or "清仓" in note for note in result["notes"])
 
 
-# 验证轮换时可以使用已确认卖出释放的资金，而不是错误地阻止买入。
+# 验证发出赎回建议不等于到账，实际到账并计入可用现金后方可轮换。
 def test_allocation_rotation_uses_released_cash():
     result = allocate_incremental_capital(
         current_mv={"A": 10.0, "B": 0.0},
@@ -106,6 +106,16 @@ def test_allocation_rotation_uses_released_cash():
     )
 
     assert result["per_fund"]["A"]["target_amount"] == pytest.approx(0.0)
+    assert result["per_fund"]["B"]["action_amount"] == 0.0
+    assert result["allocated_capital"] == 0.0
+    assert not result["fully_allocated"]
+
+    result = allocate_incremental_capital(
+        current_mv={"A": 0.0, "B": 0.0},
+        target_weight={"A": 0.0, "B": 1.0},
+        available_capital=10.0,
+    )
+    assert result["allocated_capital"] == pytest.approx(10.0)
     assert result["per_fund"]["B"]["target_amount"] == pytest.approx(10.0)
     assert result["per_fund"]["B"]["action_amount"] == pytest.approx(10.0)
 
