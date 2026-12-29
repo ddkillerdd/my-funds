@@ -308,36 +308,20 @@ DEBATE_PROMPT = """你是辩论综合裁判。你的任务是在四个独立分�
 ## 四位分析师的意见
 {analyst_opinions}
 
-## 操作建议决策表（必须严格参照，不可自行降低标准）
+## 定性解释参考
 
-### action.type 决策规则
+action.type 只解释既有量化判断，不能推翻量化动作。不得据下表生成交易幅度或执行指令。
 | 条件 | action | 说明 |
 |------|--------|------|
-| health≥80 且 Sharpe>1.0 且 trend=up | buy | 基本面/趋势/性价比三优，可新建或大幅增持 |
-| health≥65 且 trend=up 且 Sharpe>0.5 | hold | 趋势健康，风险调整收益可接受 |
-| health≥65 但 trend=down 或 MACD=death_cross_active | watch | 仓位不调但需密切监控，附触发条件 |
-| health 45-65 且 Sharpe<0.5 | reduce | 风险调整收益差，减仓10-20% |
-| health 45-65 且 当前回撤>历史最大回撤的60% | reduce | 回撤接近历史极值，减仓10-20% |
-| health<45 | reduce | 综合质量差，减仓20-30% |
-| health<30 或 回撤>-30% 或 Sharpe<-0.5 | sell | 极端恶化，清仓或大幅减仓 |
+| health≥80 且 Sharpe>1.0 且 trend=up | buy | 多项指标良好 |
+| health≥65 且 trend=up 且 Sharpe>0.5 | hold | 趋势和风险调整收益可接受 |
+| health≥65 但 trend=down 或 MACD=death_cross_active | watch | 趋势或技术信号转弱 |
+| health 45-65 且 Sharpe<0.5 | reduce | 风险调整收益较弱 |
+| health 45-65 且当前回撤幅度达到历史最大回撤幅度的60% | reduce | 回撤接近历史极值 |
+| health<45 | reduce | 综合质量较弱；health<30 时按下一行解释为 sell |
+| health<30 或当前回撤幅度超过30% 或 Sharpe<-0.5 | sell | 综合指标或风险显著恶化 |
 
-### action.change_pct 仓位调整幅度
-| action | change_pct 范围 | 约束 |
-|--------|----------------|------|
-| buy | +15~25% | 新建仓或大幅增持 |
-| add (增持) | +5~15% | 在持有基础上加仓 |
-| hold | 0% | 不调整 |
-| watch | 0% | 不调整但设触发条件 |
-| reduce | -10~25% | 根据恶化程度递增 |
-| sell | -50~100% | 大幅减仓或清仓 |
-
-### action.trigger_conditions（必须提供，2-3 个可量化条件）
-格式: "指标名 阈值 → 执行操作"
-示例:
-- "MACD柱 < -0.005 → 转为 reduce"
-- "当前回撤 > -15% → 追加减仓5%"
-- "RSI < 30 且连续3日 → 触发紧急减仓"
-- "Sharpe 连续2月 < 0 → 转为 sell 候选"
+action 仅表达定性建议及简短理由。仓位、金额、变化幅度和触发执行由量化决策引擎负责，不要生成这些数值。
 
 ### health_score 计算引导（不要简单平均4个视角）
 - trend_score 权重 25%: 趋势是短期价格走向
@@ -372,14 +356,7 @@ DEBATE_PROMPT = """你是辩论综合裁判。你的任务是在四个独立分�
   ],
   "action": {{
     "type": "hold",
-    "confidence": 0.70,
-    "reasoning": "趋势向好但性价比一般。建议维持当前仓位。",
-    "change_pct": 0,
-    "trigger_conditions": [
-      "MACD柱 < -0.005 → 转为reduce，减仓10%",
-      "当前回撤 > -8% → 追加减仓5%"
-    ],
-    "target_ratio_pct": null
+    "reasoning": "趋势向好但性价比一般。建议维持当前仓位。"
   }},
   "confidence": 0.72,
   "uncertainties": []
@@ -392,10 +369,8 @@ DEBATE_PROMPT = """你是辩论综合裁判。你的任务是在四个独立分�
 - consensus_label: full_consensus(>0.85) / broad_agreement(0.65-0.85) / partial_disagreement(0.40-0.65) / sharp_disagreement(<0.40)
 - health_score: 0-100, 遵循上述权重引导，且满足 Sharpe<0 时≤55 等硬上限
 - strengths/risks: 各3-5条, 每条都引用具体数据
-- action.type: buy/hold/sell/reduce/add/watch (严格按上方决策表)
-- action.change_pct: 必须给出，遵循仓位调整幅度表
-- action.trigger_conditions: 必须给出 2-3 个可量化触发条件
-- action.target_ratio_pct: 若建议调仓则给出目标占比(百分比数字)，否则 null
+- action.type: buy/hold/sell/reduce/add/watch，仅作对量化结论的定性解释，不得推翻量化判断
+- action.reasoning: 简短说明判断理由，不得给出仓位、金额或交易幅度
 - 如果多位分析师方向冲突, 不要强行调和, 降低 confidence 和 consensus_level
 """
 
@@ -459,39 +434,18 @@ PORTFOLIO_PROMPT = """你是组合诊断专家。你的任务是综合分析整�
 """
 
 
-CROSS_VALID_PROMPT = """你是交叉验证审计员。你的任务是逐条检查整份分析报告，找出:
-1. 矛盾 — 不同部分之间的结论冲突
-2. 幻觉 — 引用数值无法在原始数据中验证的结论
-3. 遗漏 — 重要风险未被讨论
-4. 置信度虚高 — 数据不足但结论过于确定的情况
+CROSS_VALID_PROMPT = """你是交叉验证审计员。逐基金核对报告摘要和量化事实卡：检查视角及综合判断之间的矛盾、无法由事实卡支持的数值或判断、遗漏的重要风险，以及数据不足却置信度过高。
 
-{base_rules}
-
-## 完整分析报告（需审计）
+## 逐基金审计摘要与量化事实
 {full_report_text}
 
-## 量化事实卡汇总
+## 其他量化事实
 {all_fact_cards}
 
-## 输出 JSON Schema
-```json
-{{
-  "issues_found": 2,
-  "issues": [
-    {{
-      "type": "contradiction",
-      "location": "value_view vs debate_summary",
-      "detail": "价值面诊断为'性价比低'(score=45), 但辩论综合给出了'持有'建议和health_score=65",
-      "severity": "moderate",
-      "recommendation": "建议将debate_summary.health_score下调至50-55, 或者修正value_view的score"
-    }}
-  ],
-  "overall_audit_pass": true,
-  "adjusted_overall_confidence": 0.65,
-  "confidence_adjustment_reason": "发现2个矛盾, 降低了综合置信度",
-  "warnings": ["多数净值数据不足1年, 长期指标置信度有限"]
-}}
-```
+只有完整审阅所有基金和组合内容后才能通过。发现重大矛盾、无法核实的关键判断、重大风险遗漏，或输入不完整/无法审核时，overall_audit_pass 必须为 false。adjusted_overall_confidence 必须是 0 到 1 的 JSON 数字。{warning_rule}
+
+只输出一个完整 JSON 对象，且只包含以下三个字段，不要 diagnosis、uncertainties、代码围栏、前后文字或重复键：
+{{"overall_audit_pass": false, "adjusted_overall_confidence": 0.0, "warnings": ["简短问题"]}}
 """
 
 
@@ -558,10 +512,12 @@ def build_portfolio_prompt(
     )
 
 
-def build_cross_validation_prompt(full_report_text: str, all_fact_cards: str) -> str:
-    """Build cross-validation prompt."""
-    return CROSS_VALID_PROMPT.format(
-        base_rules=_base_rules(),
+def build_cross_validation_prompt(full_report_text: str, all_fact_cards: str, compact: bool = False) -> str:
+    """构建主用或备用交叉验证提示，审核标准保持一致。"""
+    prompt = CROSS_VALID_PROMPT.format(
         full_report_text=full_report_text,
         all_fact_cards=all_fact_cards,
+        warning_rule=("warnings 可为空；如有，最多 1 条简短警告。" if compact
+                      else "warnings 只列简短问题，可为空数组。"),
     )
+    return prompt

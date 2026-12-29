@@ -61,6 +61,7 @@ from .prompts import (
 from .llm_client import (
     LLMConfig,
     LLMClient,
+    LLMAuthenticationError,
     parse_json_response,
     validate_diagnosis_json,
     normalize_action,
@@ -88,6 +89,120 @@ logger = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
 
 
+# 只解析完整 JSON 对象并拒绝重复键，禁止从截断文本中提取局部对象。
+def _strict_json_object(raw: str) -> Optional[dict]:
+    # 检查 JSON 对象内部的重复键，避免静默覆盖审核字段。
+    def reject_duplicate_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(raw, object_pairs_hook=reject_duplicate_pairs)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+# 将自由文本限制为摘要字段长度，防止审计提示被单条原文撑大。
+def _summary_text(value: Any, limit: int = 180) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
+# 保留有限的诊断句子，不传递整个模型响应或嵌套对象。
+def _summary_lines(value: Any, limit: int = 2) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    return [_summary_text(item) for item in value[:limit] if isinstance(item, str)]
+
+
+# 组装逐基金审计摘要，按代码关联诊断和事实卡，不依赖列表顺序。
+def _cross_validation_summary(report: AnalysisReport, per_fund_qi: List[QuantIndicators]) -> dict:
+    facts_by_code = {}
+    for qi in per_fund_qi:
+        facts_by_code[qi.fund_code] = build_fact_card(qi)
+
+    funds = []
+    for fd in report.per_fund_diagnosis:
+        views = {}
+        for name in ("trend", "risk", "value", "technical"):
+            view = getattr(fd, f"{name}_view", None)
+            if view is None:
+                views[name] = None
+                continue
+            views[name] = {
+                "score": view.overall_score,
+                "confidence": view.confidence,
+                "judgments": [
+                    {"claim": _summary_text(getattr(item, "claim", "")),
+                     "evidence": _summary_text(getattr(item, "evidence", ""))}
+                    for item in (view.diagnosis or [])[:2]
+                ],
+                "key_risk": _summary_text(view.key_risk),
+            }
+        debate = fd.debate_summary
+        action = debate.action if debate and isinstance(debate.action, dict) else {}
+        risk_hits = action.get("risk_hits", [])
+        risk_hits = [_summary_text(item, 40) for item in risk_hits[:8] if isinstance(item, str)] if isinstance(risk_hits, list) else []
+        funds.append({
+            "fund_code": _summary_text(fd.fund_code, 32),
+            "date": _summary_text(getattr(fd.ground_truth, "current_nav_date", ""), 32),
+            "quality": _summary_text(getattr(fd.ground_truth, "data_quality", ""), 32),
+            "degraded": bool(fd.degraded),
+            "degraded_steps": [_summary_text(x, 80) for x in (fd.degraded_steps or [])[:8] if isinstance(x, str)],
+            "views": views,
+            "debate": None if debate is None else {
+                "health_score": debate.health_score,
+                "confidence": debate.confidence,
+                "consensus_level": debate.consensus_level,
+                "contradictions": [
+                    {"views": _summary_lines(getattr(item, "views", []), 4),
+                     "issue": _summary_text(getattr(item, "issue", "")),
+                     "severity": _summary_text(getattr(item, "severity", ""), 24)}
+                    for item in (debate.contradictions or [])[:3]
+                ],
+                "risks": _summary_lines(debate.risks, 3),
+                "quant_action": {
+                    key: (risk_hits if key == "risk_hits" else action.get(key))
+                    for key in ("action", "type", "action_amount", "target_amount", "current_amount",
+                                "target_weight", "target_weight_pct", "risk_hits") if key in action
+                },
+            },
+            "fact_card": facts_by_code.get(fd.fund_code, "事实卡缺失"),
+        })
+
+    ground = report.ground_truth
+    portfolio = report.portfolio_diagnosis
+    return {
+        "portfolio_totals": None if ground is None else {
+            "total_market_value": ground.total_market_value, "total_cost": ground.total_cost,
+            "total_pnl": ground.total_pnl, "total_pnl_pct": ground.total_pnl_pct,
+            "holding_count": ground.holding_count, "active_count": ground.active_count,
+            "data_start_date": ground.data_start_date, "data_end_date": ground.data_end_date,
+            "quality": ground.overall_data_quality,
+        },
+        "portfolio_diagnosis": None if portfolio is None else {
+            "health_score": portfolio.overall_health_score,
+            "concentration_risk": portfolio.concentration_risk,
+            "correlation_issues": portfolio.correlation_issues[:8],
+            "efficient_frontier": portfolio.efficient_frontier_analysis,
+            "strengths": _summary_lines(portfolio.strengths, 4),
+            "weaknesses": _summary_lines(portfolio.weaknesses, 4),
+        },
+        "input_complete": (
+            bool(per_fund_qi) and bool(report.per_fund_diagnosis)
+            and len(facts_by_code) == len(per_fund_qi) == len(funds)
+            == len({fd.fund_code for fd in report.per_fund_diagnosis})
+            and {qi.fund_code for qi in per_fund_qi}
+            == {fd.fund_code for fd in report.per_fund_diagnosis}
+        ),
+        "funds": funds,
+    }
+
+
 # 只接受有限的实数，避免布尔值、字符串和非有限数进入置信度与完整度计算。
 def _finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -98,22 +213,53 @@ def _valid_score(value: Any, upper: int = 1) -> bool:
     return _finite_number(value) and 0 <= value <= upper
 
 
-# 只接收具备必要诊断内容、各级分值合法的模型回应。
+# 只接收四个单视角具备必要诊断内容的模型回应。
 def _checked_diagnosis(raw: str, role: str) -> Optional[dict]:
     data = parse_json_response(raw)
     if not data or validate_diagnosis_json(data, role) or not _valid_score(data.get("confidence")):
         return None
-    if role == "debate":
-        if not _valid_score(data["consensus_level"]) or not _valid_score(data["health_score"], 100):
+    for item in data["diagnosis"]:
+        if not isinstance(item, dict) or not _valid_score(item.get("confidence")):
             return None
-        reliability = data.get("model_reliability", {})
-        if not isinstance(reliability, dict) or not all(_valid_score(x) for x in reliability.values()):
-            return None
-    else:
-        for item in data["diagnosis"]:
-            if not isinstance(item, dict) or not _valid_score(item.get("confidence")):
-                return None
     return data
+
+
+# 校验辩论结构，避免错误列表或对象在报告序列化阶段破坏输出。
+def _valid_debate_structure(data: dict) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if not all(_valid_score(data.get(key)) for key in ("confidence", "consensus_level")):
+        return False
+    if not _valid_score(data.get("health_score"), 100):
+        return False
+    if not isinstance(data.get("action"), dict):
+        return False
+    if any(key in data["action"] and not isinstance(data["action"][key], str)
+           for key in ("reasoning", "type", "action")):
+        return False
+    if any(key in data and not isinstance(data[key], str) for key in ("consensus_label", "health_label")):
+        return False
+    for key in ("strengths", "risks"):
+        if not isinstance(data.get(key), list) or any(not isinstance(item, str) for item in data[key]):
+            return False
+    for key in ("uncertainties", "conflict_models"):
+        if key in data and (not isinstance(data[key], list) or any(not isinstance(item, str) for item in data[key])):
+            return False
+    contradictions = data.get("contradictions")
+    if not isinstance(contradictions, list):
+        return False
+    for item in contradictions:
+        if (not isinstance(item, dict) or set(item) - {"views", "issue", "severity", "resolution"}
+                or not isinstance(item.get("views"), list)
+                or any(not isinstance(view, str) for view in item["views"])
+                or not isinstance(item.get("issue"), str)
+                or ("resolution" in item and not isinstance(item["resolution"], str))
+                or item.get("severity") not in ("minor", "moderate", "major")):
+            return False
+    reliability = data.get("model_reliability", {})
+    if not isinstance(reliability, dict) or any(not _valid_score(value) for value in reliability.values()):
+        return False
+    return True
 
 
 # 按实际计算窗口核对决策所需的数据，货币基金不参与技术面分析。
@@ -779,22 +925,30 @@ class Analyzer:
             # Inject model source context into debate prompt
             prompt += f"\n\n## 模型来源（不同视角由不同AI模型分析）\n{source_info}\n\n请检查：不同模型的判断是否存在系统性偏差？（例如某个模型在回撤极大的基金上仍然给高分）"
 
-            try:
-                raw = self.llm.call(prompt, temperature=0.1, max_tokens=3072, json_mode=True,
-                                     step_label=f"debate_{qi.fund_code}", model=debate_model)
-                debate_model_used = debate_model
-            except Exception:
-                if debate_fallback == debate_model:
-                    raise
-                logger.info(f"Debate model {debate_model} failed, falling back to {debate_fallback}")
-                raw = self.llm.call(prompt, temperature=0.1, max_tokens=3072, json_mode=True,
-                                     step_label=f"debate_{qi.fund_code}_fb", model=debate_fallback)
-                debate_model_used = debate_fallback
-
-            data = _checked_diagnosis(raw, "debate")
+            candidates = [debate_model] + ([debate_fallback] if debate_fallback != debate_model else [])
+            data = None
+            for index, candidate_model in enumerate(candidates):
+                try:
+                    candidate_prompt = prompt
+                    if index:
+                        candidate_prompt += "\n\n备用输出要求：严格返回完整 JSON 对象；保留矛盾、共识、健康分、优势、风险和置信度。action 仅作说明，禁止给出或改写量化金额与仓位。"
+                    raw = self.llm.call(
+                        candidate_prompt, temperature=0.1, max_tokens=3072, json_mode=True,
+                        step_label=f"debate_{qi.fund_code}" if not index else f"debate_{qi.fund_code}_fb",
+                        model=candidate_model,
+                    )
+                    candidate_data = _strict_json_object(raw)
+                    if not candidate_data or not _valid_debate_structure(candidate_data):
+                        raise ValueError("invalid debate object")
+                    data = candidate_data
+                    break
+                except LLMAuthenticationError:
+                    logger.warning("Debate authentication failed; backup stopped")
+                    break
+                except Exception as exc:
+                    logger.warning("Debate candidate failed: category=%s", type(exc).__name__)
 
             if data:
-                raw_action = data.get("action") or {}
                 # 量化动作锁死，LLM 输出降级为解释/矛盾标注
                 final_action = merge_with_llm_explanation(quant_action, data)
                 final_action["regime"] = regime
@@ -821,7 +975,7 @@ class Analyzer:
             else:
                 raise ValueError("Failed to parse JSON")
         except Exception as e:
-            logger.warning(f"Debate failed for {qi.fund_code}: {e}")
+            logger.warning("Debate synthesis failed: category=%s", type(e).__name__)
             data = fallback_debate(qi, trend.__dict__, risk.__dict__, value.__dict__, technical.__dict__)
             final_action = merge_with_llm_explanation(quant_action, data.get("action") or {})
             final_action["regime"] = regime
@@ -1152,11 +1306,11 @@ class Analyzer:
         """Cross-validate the full report for contradictions and hallucinations."""
         try:
             # 准备材料失败时也必须给出明确的验证状态，保留此前已完成的分析。
-            report_text = json.dumps(report.__dict__, default=str, ensure_ascii=False, indent=2)
-            if len(report_text) > 8000:
-                report_text = report_text[:8000] + "\n... (truncated)"
-            all_facts = "\n\n---\n\n".join(build_fact_card(qi) for qi in per_fund_qi)
-            prompt = build_cross_validation_prompt(report_text, all_facts)
+            summary = _cross_validation_summary(report, per_fund_qi)
+            if not summary["input_complete"]:
+                raise ValueError("cross-validation input mismatch")
+            report_text = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+            prompt = build_cross_validation_prompt(report_text, "逐基金事实卡已包含于摘要。")
             # 交叉验证只使用统一配置中的模型，禁止回退到代码内过期模型。
             crossval_primary = self.llm.config.model_assignments.get(
                 "cross_val", self.llm.config.primary_model
@@ -1165,20 +1319,43 @@ class Analyzer:
             crossval_fallback = self._configured_fallback_model(crossval_primary)
             if crossval_fallback != crossval_primary:
                 crossval_models.append(crossval_fallback)
-            for m in crossval_models:
+            audit_result = None
+            for model_index, m in enumerate(crossval_models):
                 try:
-                    raw = self.llm.call(prompt, temperature=0.0, max_tokens=3072, json_mode=True,
+                    candidate_prompt = (prompt if model_index == 0 else
+                                        build_cross_validation_prompt(report_text, "逐基金事实卡已包含于摘要。", compact=True))
+                    raw = self.llm.call(candidate_prompt, temperature=0.0, max_tokens=3072, json_mode=True,
                                         step_label="cross_val", model=m)
-                    data = parse_json_response(raw) or {}
+                    data = _strict_json_object(raw) or {}
                     score = data.get("adjusted_overall_confidence")
                     accepted = data.get("overall_audit_pass")
-                    if not _valid_score(score) or not isinstance(accepted, bool):
-                        raise ValueError("交叉验证缺少有效分值或审核结论")
+                    denied = accepted is False or (accepted is True and _valid_score(score) and score <= 0.4)
+                    if denied:
+                        warnings = data.get("warnings", [])
+                        if not isinstance(warnings, list) or any(not isinstance(x, str) for x in warnings):
+                            warnings = []
+                        score = score if _valid_score(score) else 0.0
+                        warnings = [_summary_text(item, 180) for item in warnings[:8]]
+                        passed = False
+                    else:
+                        allowed = {"overall_audit_pass", "adjusted_overall_confidence", "warnings"}
+                        warnings = data.get("warnings", [])
+                        if (set(data) - allowed or not {"overall_audit_pass", "adjusted_overall_confidence"}.issubset(data)
+                                or not _valid_score(score) or accepted is not True
+                                or not isinstance(warnings, list) or any(not isinstance(x, str) for x in warnings)):
+                            raise ValueError("交叉验证缺少有效分值或审核结论")
+                        passed = score > 0.4
+                        warnings = [_summary_text(item, 180) for item in warnings[:8]]
+                    audit_result = (score, passed, warnings)
+                except LLMAuthenticationError:
+                    logger.warning("交叉验证认证失败，已停止备用模型")
+                    break
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("交叉验证候选失败，异常类别=%s", type(exc).__name__)
                     continue
-
-                passed = accepted and score > 0.4
+                break
+            if audit_result is not None:
+                score, passed, warnings = audit_result
                 return GlobalConfidence(
                     cross_validation_status="passed" if passed else "rejected",
                     overall=score,
@@ -1193,7 +1370,7 @@ class Analyzer:
                         "analysis_consistency": score,
                         "model_capability": 0.65,
                     },
-                    warnings=data.get("warnings", []),
+                    warnings=[_summary_text(item, 180) for item in warnings[:8]],
                     suggestion="" if passed else "请复核未通过交叉验证的分析",
                 )
         except Exception as exc:

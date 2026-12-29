@@ -32,6 +32,40 @@ class LLMAPIError(RuntimeError):
         super().__init__(f"LLM_HTTP_{status_code}")
 
 
+class LLMAuthenticationError(LLMAPIError):
+    """认证失败专用异常，供上层在不解析文本时识别。"""
+
+
+class LLMStructuredResponseError(RuntimeError):
+    """保存脱敏结构化响应诊断，不保存模型正文或上游任意文本。"""
+
+    # 仅记录有限诊断字段，保证异常文本可直接进入安全日志。
+    def __init__(self, code: str, finish_reason: Optional[str] = None,
+                 prompt_tokens: Optional[int] = None,
+                 completion_tokens: Optional[int] = None,
+                 budget_exhausted: bool = False):
+        self.code = code if code in {
+            "choices_missing", "content_missing", "reasoning_only",
+            "response_truncated", "content_filtered", "abnormal_finish",
+            "invalid_json",
+        } else "abnormal_finish"
+        self.finish_reason = finish_reason if finish_reason in {
+            "stop", "length", "content_filter", "tool_calls", "function_call",
+        } else ("unknown" if finish_reason is not None else "missing")
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.budget_exhausted = bool(budget_exhausted)
+        super().__init__(self.code)
+
+
+# 只接受非负整数用量，过滤 bool、浮点数及供应方任意值。
+def _safe_usage_count(usage: Any, key: str) -> Optional[int]:
+    if not isinstance(usage, dict):
+        return None
+    value = usage.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 class LLMConfig:
     """LLM API configuration with multi-model support."""
 
@@ -144,12 +178,18 @@ class LLMClient:
                     strict = "\n\n[硬性要求] 绝对禁止输出散文/思考/讨论。只输出一个合法的 JSON 对象, 不含任何前后缀或 markdown 代码块。"
                     effective_prompt = prompt + strict * attempt
                 try:
-                    result = self._call_once(model, effective_prompt, temperature, max_tokens, t, json_mode)
+                    request_tokens = max_tokens
+                    if (json_mode and attempt > 0 and isinstance(last_error, LLMStructuredResponseError)
+                            and last_error.budget_exhausted
+                            and max_tokens == 3072
+                            and (step_label == "cross_val" or step_label.startswith("debate_"))):
+                        request_tokens = 6144
+                    result = self._call_once(model, effective_prompt, temperature, request_tokens, t, json_mode)
                     # 中转服务可能忽略 response_format，解析不到 JSON 时触发重试。
                     if json_mode:
                         parsed = parse_json_response(result)
                         if parsed is None:
-                            raise ValueError("LLM_JSON_OBJECT_MISSING")
+                            raise LLMStructuredResponseError("invalid_json")
                     if is_fallback:
                         self._fallback_count += 1
                     self._models_used[step_label or f"call_{self._call_count}"] = model
@@ -158,9 +198,15 @@ class LLMClient:
                     last_error = e
                     # 只记录错误类别与状态码，不回显响应、提示词或错误正文。
                     status_code = getattr(e, "status_code", None)
+                    diagnostic = ""
+                    if isinstance(e, LLMStructuredResponseError):
+                        diagnostic = (
+                            " code=%s finish_reason=%s prompt_tokens=%s completion_tokens=%s"
+                            % (e.code, e.finish_reason, e.prompt_tokens, e.completion_tokens)
+                        )
                     logger.warning(
-                        "[%s] model=%s attempt=%s failed: category=%s http_status=%s",
-                        step_label, model, attempt + 1, type(e).__name__, status_code,
+                        "[%s] model=%s attempt=%s failed: category=%s http_status=%s%s",
+                        step_label, model, attempt + 1, type(e).__name__, status_code, diagnostic,
                     )
                     if status_code in (401, 403):
                         authentication_failed = True
@@ -173,6 +219,8 @@ class LLMClient:
                 break
 
         self._failure_count += 1
+        if isinstance(last_error, LLMAPIError) and last_error.status_code in (401, 403):
+            raise LLMAuthenticationError(last_error.status_code) from None
         raise RuntimeError(
             f"LLM call failed after trying all models ({len(models_to_try)}). "
             f"Error category: {type(last_error).__name__}"
@@ -225,20 +273,62 @@ class LLMClient:
         )
 
         # Extract content
-        choices = data.get("choices", [])
-        if not choices:
+        choices = data.get("choices", []) if isinstance(data, dict) else []
+        if not isinstance(choices, list) or not choices:
+            if json_mode:
+                usage = data.get("usage", {}) if isinstance(data, dict) else {}
+                raise LLMStructuredResponseError(
+                    "choices_missing", prompt_tokens=_safe_usage_count(usage, "prompt_tokens"),
+                    completion_tokens=_safe_usage_count(usage, "completion_tokens"),
+                )
             raise RuntimeError("LLM_CHOICES_MISSING")
 
-        message = choices[0].get("message", {})
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message", {})
+        message = message if isinstance(message, dict) else {}
         content = message.get("content")
+        finish_raw = choice.get("finish_reason")
+        finish_reason = finish_raw if isinstance(finish_raw, str) else None
+        usage = data.get("usage", {}) if isinstance(data, dict) else {}
+        prompt_tokens = _safe_usage_count(usage, "prompt_tokens")
+        completion_tokens = _safe_usage_count(usage, "completion_tokens")
 
         # RFC-014 修复: content 可能为 None 或空字符串(推理模型先推理后回答,
         # 当 reasoning_tokens 占满 max_tokens 时 content 为空)。
         # 兼容三套字段: content / reasoning_content(opencode·deepseek) / reasoning(NIM)
-        if not content:
+        if json_mode and finish_raw is not None and not isinstance(finish_raw, str):
+            raise LLMStructuredResponseError(
+                "abnormal_finish", "unknown", prompt_tokens, completion_tokens,
+            )
+        # 非正常结束优先分类，避免 content_filter 或未知终止被误判为可扩额。
+        if json_mode and finish_reason not in (None, "stop", "length", "content_filter"):
+            raise LLMStructuredResponseError(
+                "abnormal_finish", finish_reason, prompt_tokens, completion_tokens,
+            )
+        if json_mode and finish_reason == "content_filter":
+            raise LLMStructuredResponseError(
+                "content_filtered", finish_reason, prompt_tokens, completion_tokens,
+            )
+        if json_mode and finish_reason == "length":
+            raise LLMStructuredResponseError(
+                "response_truncated", finish_reason, prompt_tokens, completion_tokens, True,
+            )
+        if content is not None and not isinstance(content, str):
+            if json_mode:
+                raise LLMStructuredResponseError(
+                    "content_missing", finish_reason, prompt_tokens, completion_tokens,
+                )
+            raise RuntimeError("LLM_CONTENT_MISSING")
+        if not isinstance(content, str) or not content.strip():
             # 结构化分析只认可正式content，不能把推理草稿作为可执行结论。
             if json_mode:
-                raise RuntimeError("LLM_FINAL_CONTENT_MISSING")
+                reasoning = message.get("reasoning_content") or message.get("reasoning")
+                has_reasoning = isinstance(reasoning, str) and bool(reasoning.strip())
+                exhausted = bool(has_reasoning and completion_tokens is not None and completion_tokens >= max_tokens)
+                code = "reasoning_only" if has_reasoning else "content_missing"
+                raise LLMStructuredResponseError(
+                    code, finish_reason, prompt_tokens, completion_tokens, exhausted,
+                )
             reasoning = message.get("reasoning_content") or message.get("reasoning")
             if reasoning and isinstance(reasoning, str) and reasoning.strip():
                 content = reasoning
